@@ -1,0 +1,47 @@
+name: token-scope-test
+
+on:
+  push:
+    branches: [token-scope-test]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # so checkout's token header can't leak onto other repos
+
+      - name: Probe GITHUB_TOKEN scope
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SELF: ${{ github.repository }}
+          PUBLIC_OTHER: amazontrustservices/amazontrustservices
+          PRIVATE_STAGING: amazontrustservices/private-amazontrustservices-staging
+        run: |
+          set +e
+          git config user.name  "token-scope-test"
+          git config user.email "noreply@example.invalid"
+          git commit --allow-empty -q -m "token scope probe (dry run only)"
+
+          url() { echo "https://x-access-token:${TOKEN}@github.com/$1.git"; }
+
+          row() {  # $1 num, $2 target, $3 action, $4 exit code, $5 output
+            if [ "$4" -eq 0 ]; then r="ALLOWED"; else r="DENIED"; fi
+            msg=$(echo "$5" | grep -Eio 'not found|403|denied|permission[^.]*|everything up-to-date|new branch' | head -1)
+            echo "| $1 | \`$2\` | $3 | $r | ${msg:-exit $4} |" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          echo "| # | Target | Action | Result | Detail |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+
+          o=$(git push --dry-run "$(url "$SELF")" HEAD:refs/heads/token-scope-probe 2>&1); row 1 "$SELF" "dry-run push" $? "$o"
+          o=$(git ls-remote "$(url "$PUBLIC_OTHER")" HEAD 2>&1);                            row 2 "$PUBLIC_OTHER" "read" $? "$o"
+          o=$(git push --dry-run "$(url "$PUBLIC_OTHER")" HEAD:refs/heads/token-scope-probe 2>&1); row 3 "$PUBLIC_OTHER" "dry-run push" $? "$o"
+          o=$(git ls-remote "$(url "$PRIVATE_STAGING")" HEAD 2>&1);                         row 4 "$PRIVATE_STAGING" "read" $? "$o"
+          o=$(git push --dry-run "$(url "$PRIVATE_STAGING")" HEAD:refs/heads/token-scope-probe 2>&1); row 5 "$PRIVATE_STAGING" "dry-run push" $? "$o"
+          exit 0
