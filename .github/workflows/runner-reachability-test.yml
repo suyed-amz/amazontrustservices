@@ -1,0 +1,119 @@
+name: Runner reachability test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [runner-reachability-test]
+
+permissions:
+  contents: read
+
+env:
+  USER_AGENT: ATSGazette-reachability-test/1.0 (+https://github.com/suyed-amz/amazontrustservices)
+
+jobs:
+  reachability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Print runner egress IP
+        run: |
+          curl -sS --max-time 30 --user-agent "$USER_AGENT" https://checkip.amazonaws.com
+
+      - name: Probe HTTPS targets
+        shell: bash
+        run: |
+          set -u
+          set -o pipefail
+
+          work_dir="$(mktemp -d)"
+          summary_file="$GITHUB_STEP_SUMMARY"
+          target_1_failed=0
+
+          printf '| Target | Method | UA | Status | Bytes | SHA-256 |\n' >> "$summary_file"
+          printf '|---|---|---:|---:|---:|---|\n' >> "$summary_file"
+
+          record_get() {
+            local label="$1"
+            local target="$2"
+            local ua_mode="$3"
+            local body="$work_dir/$label.body"
+            local metrics=""
+            local curl_exit=0
+            local status="000"
+            local curl_bytes="0"
+            local elapsed="NA"
+            local bytes="0"
+            local sha256="-"
+
+            : > "$body"
+            if [[ "$ua_mode" == "yes" ]]; then
+              metrics="$(curl -sS -L --max-time 30 --compressed \
+                --user-agent "$USER_AGENT" -o "$body" \
+                -w '%{http_code}\t%{size_download}\t%{time_total}\n' \
+                "$target")" || curl_exit=$?
+            else
+              metrics="$(curl -sS -L --max-time 30 --compressed \
+                -H 'User-Agent:' -o "$body" \
+                -w '%{http_code}\t%{size_download}\t%{time_total}\n' \
+                "$target")" || curl_exit=$?
+            fi
+
+            IFS=$'\t' read -r status curl_bytes elapsed <<< "$metrics"
+            status="${status:-000}"
+            curl_bytes="${curl_bytes:-0}"
+            elapsed="${elapsed:-NA}"
+            bytes="$(wc -c < "$body" | tr -d ' ')"
+            sha256="$(sha256sum "$body" | awk '{print $1}')"
+
+            printf '%s: GET %s, UA=%s, HTTP=%s, bytes=%s, curl_size=%s, sha256=%s, time=%ss, curl_exit=%s\n' \
+              "$label" "$target" "$ua_mode" "$status" "$bytes" "$curl_bytes" "$sha256" "$elapsed" "$curl_exit"
+            printf '| `%s` | GET | %s | %s | %s | `%s` |\n' \
+              "$target" "$ua_mode" "$status" "$bytes" "$sha256" >> "$summary_file"
+
+            if [[ "$label" == "eu-root-pem" && ( "$status" != "200" || "$bytes" != "1569" ) ]]; then
+              target_1_failed=1
+            fi
+          }
+
+          record_head() {
+            local label="$1"
+            local target="$2"
+            local metrics=""
+            local curl_exit=0
+            local status="000"
+            local elapsed="NA"
+
+            metrics="$(curl -sS -L -I --max-time 30 --compressed \
+              --user-agent "$USER_AGENT" -o /dev/null \
+              -w '%{http_code}\t%{time_total}\n' "$target")" || curl_exit=$?
+            IFS=$'\t' read -r status elapsed <<< "$metrics"
+            status="${status:-000}"
+            elapsed="${elapsed:-NA}"
+
+            printf '%s: HEAD %s, UA=yes, HTTP=%s, bytes=0, sha256=-, time=%ss, curl_exit=%s\n' \
+              "$label" "$target" "$status" "$elapsed" "$curl_exit"
+            printf '| `%s` | HEAD | yes | %s | 0 | `-` |\n' \
+              "$target" "$status" >> "$summary_file"
+          }
+
+          record_get "eu-root-pem" \
+            "https://amazontrustservices.eu/assets/repository/Amazon-RSA-2048-Root-EU-M1.pem" yes
+          record_get "eu-cp-cps-pdf" \
+            "https://amazontrustservices.eu/assets/repository/ats-cp-cps-2.7.pdf" yes
+          record_get "ats-repository" \
+            "https://www.amazontrust.com/repository/" yes
+          record_get "eu-missing-md-with-ua" \
+            "https://amazontrustservices.eu/assets/repository/does-not-exist-reachability-test.md" yes
+          record_get "eu-missing-md-without-ua" \
+            "https://amazontrustservices.eu/assets/repository/does-not-exist-reachability-test.md" no
+          record_get "github-readme" \
+            "https://raw.githubusercontent.com/amazontrustservices/amazontrustservices/main/README.md" yes
+          record_head "eu-root-pem-head" \
+            "https://amazontrustservices.eu/assets/repository/Amazon-RSA-2048-Root-EU-M1.pem"
+
+          if [[ "$target_1_failed" -ne 0 ]]; then
+            echo 'Target 1 failed: expected HTTP 200 and exactly 1569 body bytes.' >&2
+            exit 1
+          fi
