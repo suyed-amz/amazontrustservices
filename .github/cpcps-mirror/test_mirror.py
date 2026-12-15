@@ -158,7 +158,7 @@ class FetchSafetyTests(unittest.TestCase):
                 return response
 
         opener = Opener()
-        with mock.patch("mirror.urllib.request.build_opener", return_value=opener):
+        with mock.patch("sys.stderr", new=io.StringIO()), mock.patch("mirror.urllib.request.build_opener", return_value=opener):
             result = fetch_source(Source("one", "https://example.test/one.md", "cp-cps/one.md"))
         self.assertEqual("200", result.status)
         self.assertEqual(b"body", result.body)
@@ -182,7 +182,7 @@ class FetchSafetyTests(unittest.TestCase):
             def open(self, _request, timeout: int):
                 return FailingResponse()
 
-        with mock.patch("mirror.urllib.request.build_opener", return_value=Opener()):
+        with mock.patch("sys.stderr", new=io.StringIO()), mock.patch("mirror.urllib.request.build_opener", return_value=Opener()):
             result = fetch_source(Source("one", "https://example.test/one.md", "cp-cps/one.md"))
         self.assertEqual("request-error", result.status)
         self.assertIsNone(result.body)
@@ -213,12 +213,12 @@ class FetchSafetyTests(unittest.TestCase):
                 return self.response
 
         encoded = Response({"Content-Encoding": "gzip"}, b"data")
-        with mock.patch("mirror.urllib.request.build_opener", return_value=Opener(encoded)):
+        with mock.patch("sys.stderr", new=io.StringIO()), mock.patch("mirror.urllib.request.build_opener", return_value=Opener(encoded)):
             result = fetch_source(Source("encoded", "https://example.test/encoded.md", "cp-cps/encoded.md"))
         self.assertEqual("unexpected-content-encoding", result.status)
 
         oversized = Response({"Content-Length": str(mirror.MAX_RESPONSE_BYTES + 1)}, b"data")
-        with mock.patch("mirror.urllib.request.build_opener", return_value=Opener(oversized)):
+        with mock.patch("sys.stderr", new=io.StringIO()), mock.patch("mirror.urllib.request.build_opener", return_value=Opener(oversized)):
             result = fetch_source(Source("large", "https://example.test/large.md", "cp-cps/large.md"))
         self.assertEqual("response-too-large", result.status)
 
@@ -252,6 +252,8 @@ class GateTests(unittest.TestCase):
             sources_path = root / "sources.json"
             sources_path.write_text(json.dumps([GOOD_SOURCE]), encoding="utf-8")
             with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "SOURCES": str(sources_path), "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", b"new content\n")),
@@ -281,6 +283,8 @@ class GateTests(unittest.TestCase):
                 return result
 
             with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
                     {
@@ -309,7 +313,7 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, remote = make_repository(root)
             sources_path = write_sources(root, [GOOD_SOURCE])
-            with mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
@@ -348,6 +352,8 @@ class GateTests(unittest.TestCase):
 
             sources_path = write_sources(root, [GOOD_SOURCE])
             with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
                     {
@@ -388,7 +394,7 @@ class GateTests(unittest.TestCase):
             hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             hook.chmod(0o755)
             sources_path = write_sources(root, [GOOD_SOURCE])
-            with mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
@@ -419,7 +425,7 @@ class GateTests(unittest.TestCase):
             repository, remote = make_repository(root)
             summary_path = root / "summary.md"
             sources_path = write_sources(root, [GOOD_SOURCE])
-            with mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
@@ -465,7 +471,7 @@ class GateTests(unittest.TestCase):
             git(remote, "config", "core.hooksPath", str(hooks))
             summary_path = root / "summary.md"
             sources_path = write_sources(root, [GOOD_SOURCE])
-            with mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
@@ -498,7 +504,7 @@ class GateTests(unittest.TestCase):
             git(repository, "commit", "-m", "published")
             summary_path = root / "summary.md"
             sources_path = write_sources(root, [GOOD_SOURCE])
-            with mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
@@ -523,7 +529,7 @@ class GateTests(unittest.TestCase):
             summary_path = root / "summary.md"
             sources_path = write_sources(root, [GOOD_SOURCE])
             error = r"tag|name\bad"
-            with mock.patch("sys.stdout", new=io.StringIO()) as stdout, mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()) as stdout, mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
@@ -542,13 +548,96 @@ class GateTests(unittest.TestCase):
             self.assertIn(f"Run aborted: {escaped_error}", summary)
             self.assertIn(f"Run aborted: {escaped_error}", stdout.getvalue())
 
+    def test_remote_base_abort_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            summary_path = root / "summary.md"
+            sources_path = write_sources(root, [GOOD_SOURCE])
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "REMOTE": "origin",
+                        "TARGET_BRANCH": "mirror-test",
+                        "SOURCES": str(sources_path),
+                        "GITHUB_STEP_SUMMARY": str(summary_path),
+                    },
+                    clear=False,
+                ),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.remote_base", side_effect=RuntimeError("remote lookup failed")),
+            ):
+                self.assertEqual(1, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 failed", summary)
+            self.assertIn("Run aborted: remote lookup failed", summary)
+
+    def test_keyboard_interrupt_during_remote_base_propagates_after_failed_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            summary_path = root / "summary.md"
+            sources_path = write_sources(root, [GOOD_SOURCE])
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "REMOTE": "origin",
+                        "TARGET_BRANCH": "mirror-test",
+                        "SOURCES": str(sources_path),
+                        "GITHUB_STEP_SUMMARY": str(summary_path),
+                    },
+                    clear=False,
+                ),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.remote_base", side_effect=KeyboardInterrupt),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    mirror.main()
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 failed", summary)
+            self.assertIn("Run aborted: KeyboardInterrupt", summary)
+
+    def test_keyboard_interrupt_propagates_after_failed_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            summary_path = root / "summary.md"
+            sources_path = write_sources(root, [GOOD_SOURCE])
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "REMOTE": "origin",
+                        "TARGET_BRANCH": "mirror-test",
+                        "SOURCES": str(sources_path),
+                        "GITHUB_STEP_SUMMARY": str(summary_path),
+                    },
+                    clear=False,
+                ),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_source", side_effect=KeyboardInterrupt),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    mirror.main()
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 failed", summary)
+            self.assertIn("Run aborted: KeyboardInterrupt", summary)
+
     def test_partial_failure_is_reported_after_other_entries_are_processed(self) -> None:
         second = {**GOOD_SOURCE, "id": "missing", "dest": "cp-cps/missing.md"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
             sources_path = write_sources(root, [GOOD_SOURCE, second])
-            with mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
@@ -636,6 +725,24 @@ class SummaryRenderingTests(unittest.TestCase):
 
         self.assertEqual(r"one\\\|two", mirror.escape_table_cell(r"one\|two"))
 
+    def test_summary_replaces_control_characters_in_cells(self) -> None:
+        row = SummaryRow(
+            "NEW",
+            "line\nbreak\t\x1b",
+            "https://example.test/a\r\nb",
+            "2\n00",
+            "1\t2",
+            "hash\x00value",
+            "tagged",
+            "commit",
+            "tag",
+        )
+        summary = render_summary([row], "origin", "mirror-dev")
+        self.assertIn("| NEW | line break   | https://example.test/a  b | 2 00 | 1 2 |", summary)
+        self.assertNotIn("\x00", summary)
+        self.assertNotIn("\x1b", summary)
+        self.assertNotIn("\t", summary)
+
     def test_headline_reports_changed_and_no_change(self) -> None:
         self.assertEqual(
             "**Result: CHANGED** - 1 new, 0 skipped, 0 failed",
@@ -647,7 +754,11 @@ class SummaryRenderingTests(unittest.TestCase):
         )
 
     def test_write_summary_logs_headline_to_stdout(self) -> None:
-        with mock.patch("sys.stdout", new=io.StringIO()) as stdout:
+        with (
+            mock.patch("sys.stdout", new=io.StringIO()) as stdout,
+            mock.patch("sys.stderr", new=io.StringIO()),
+            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False),
+        ):
             write_summary([self.rows[0]], "origin", "mirror-dev")
         self.assertEqual("**Result: CHANGED** - 1 new, 0 skipped, 0 failed\n", stdout.getvalue())
 

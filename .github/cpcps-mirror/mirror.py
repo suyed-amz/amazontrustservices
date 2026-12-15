@@ -282,11 +282,12 @@ def fetch_source(source: Source) -> FetchResult:
 
 
 def escape_table_cell(value: str) -> str:
-    return value.replace("\\", r"\\").replace("|", r"\|")
+    printable = "".join(char if char.isprintable() else " " for char in value)
+    return printable.replace("\\", r"\\").replace("|", r"\|")
 
 
 def escape_summary_line(value: str) -> str:
-    return escape_table_cell(" ".join(value.splitlines()))
+    return escape_table_cell(value)
 
 
 def run_headline(rows: Iterable[SummaryRow], *, aborted: bool = False) -> str:
@@ -516,6 +517,11 @@ def run() -> int:
         log(f"ERROR: {aborted_error}")
         write_summary(rows, remote, target_branch, aborted_error=aborted_error)
         return 1
+    except BaseException as error:
+        aborted_error = str(error) or type(error).__name__
+        log(f"ERROR: {aborted_error}")
+        write_summary(rows, remote, target_branch, aborted_error=aborted_error)
+        raise
 
     with tempfile.TemporaryDirectory(prefix="cpcps-mirror-") as temporary_directory:
         tmp_dir = Path(temporary_directory)
@@ -557,6 +563,9 @@ def run() -> int:
             aborted_error = str(error)
             log(f"ERROR: {aborted_error}")
             return 1
+        except BaseException as error:
+            aborted_error = str(error) or type(error).__name__
+            raise
         finally:
             try:
                 write_summary(rows, remote, target_branch, aborted_error=aborted_error)

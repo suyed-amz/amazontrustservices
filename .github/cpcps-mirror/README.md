@@ -73,11 +73,12 @@ The run summary starts with a headline and then renders one row per source:
 ```
 
 `NEW` means the file was committed, pushed, and tagged in this run. `SKIPPED`
-means the fetched blob already exists on the target branch; when that branch
-exists remotely, its `commit` cell identifies the target-branch commit, and
-otherwise the cell is `-`. Its `tag` cell is always `-`. `FAILED` means the
-source could not be published; both identifier cells are `-`. Pipe characters in
-cells are escaped for Markdown tables. The headline is also written to stdout.
+means the fetched blob matches the target branch, or the base commit it would
+be created from; its `commit` cell identifies that commit, or is `-` when the
+target branch does not exist. Its `tag` cell is always `-`. `FAILED` means the
+source could not be published; both identifier cells are `-`. Pipe and
+backslash characters are escaped for Markdown tables. The headline is also
+written to stdout.
 
 ## Running
 
@@ -115,5 +116,4 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/cpcps-mirror -
 - Assert the racer SHA and git stderr for non-fast-forward failures.
 - Assert the main-branch rejection text and that the remote has no `refs/heads/main`.
 - Set `core.hooksPath` explicitly in hook-based tests.
-- Consider moving `actions/checkout` to a newer pinned major.
 - Later phase: use a GitHub App installation token so a `require PR` ruleset can name the App as its only bypass actor.
