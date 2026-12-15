@@ -1,0 +1,43 @@
+name: CP/CPS mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: Branch that receives the mirrored files
+        required: false
+        default: mirror-dev
+  # Dispatch only works once this file is on the default branch, so pushing
+  # the development branch also runs it.
+  push:
+    branches: [mirror-skeleton]
+  # TODO: enable the hourly poll once the real manifest adapter is in place.
+  # schedule:
+  #   - cron: "17 * * * *"
+
+# Pushes made with GITHUB_TOKEN do not trigger other workflows, so the
+# mirror's own commits and tags cannot start a loop.
+permissions:
+  contents: write
+
+concurrency:
+  group: cpcps-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Run mirror tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/cpcps-mirror
+
+      - name: Mirror sources to target branch
+        env:
+          REMOTE: origin
+          TARGET_BRANCH: ${{ inputs.target_branch || 'mirror-dev' }}
+        run: python3 .github/cpcps-mirror/mirror.py

@@ -1,0 +1,7 @@
+[
+  {
+    "id": "aescts-cp-cps-test",
+    "url": "https://amazontrustservices.eu/assets/repository/Amazon-RSA-2048-Root-EU-M1.pem",
+    "dest": "cp-cps/aescts-cp-cps.md"
+  }
+]
