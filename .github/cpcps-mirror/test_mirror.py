@@ -21,9 +21,11 @@ from mirror import (
     existing_blob_matches,
     fetch_source,
     render_summary,
+    run_headline,
     tag_name,
     validate_sources,
     validate_worktree_destination,
+    write_summary,
 )
 
 
@@ -246,15 +248,19 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
             sources_path = root / "sources.json"
             sources_path.write_text(json.dumps([GOOD_SOURCE]), encoding="utf-8")
             with (
-                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "SOURCES": str(sources_path), "GITHUB_STEP_SUMMARY": ""}, clear=False),
+                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "SOURCES": str(sources_path), "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", b"new content\n")),
                 mock.patch("mirror.sha256_blob", return_value="0" * 64),
             ):
                 self.assertEqual(1, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED**", summary)
+            self.assertNotIn("| NEW |", summary)
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test", check=False)
             tags = git(repository, "ls-remote", "--tags", str(remote), check=False)
             self.assertEqual("", branch.stdout)
@@ -265,11 +271,12 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
             sources_path = write_sources(root, [GOOD_SOURCE])
             original_process_sources = mirror.process_sources
 
-            def process_and_advance(repo, worktree, sources, rows):
-                result = original_process_sources(repo, worktree, sources, rows)
+            def process_and_advance(repo, worktree, sources, rows, **kwargs):
+                result = original_process_sources(repo, worktree, sources, rows, **kwargs)
                 advance_remote(root, repository, remote)
                 return result
 
@@ -280,7 +287,7 @@ class GateTests(unittest.TestCase):
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "SOURCES": str(sources_path),
-                        "GITHUB_STEP_SUMMARY": "",
+                        "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
@@ -289,6 +296,10 @@ class GateTests(unittest.TestCase):
                 mock.patch("mirror.process_sources", side_effect=process_and_advance),
             ):
                 self.assertEqual(1, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED**", summary)
+            self.assertNotIn("| NEW |", summary)
+            self.assertIn("| FAILED |", summary)
             tags = git(repository, "ls-remote", "--tags", str(remote))
             self.assertEqual("", tags.stdout)
 
@@ -317,6 +328,7 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
             seed_remote_branch(repository, remote)
 
             racer = root / "racer"
@@ -342,7 +354,7 @@ class GateTests(unittest.TestCase):
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "SOURCES": str(sources_path),
-                        "GITHUB_STEP_SUMMARY": "",
+                        "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
@@ -350,6 +362,10 @@ class GateTests(unittest.TestCase):
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)),
             ):
                 self.assertEqual(1, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED**", summary)
+            self.assertNotIn("| NEW |", summary)
+            self.assertIn("| FAILED |", summary)
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
             tags = git(repository, "ls-remote", "--tags", str(remote))
             self.assertEqual(alternate_sha, branch.stdout.split()[0])
@@ -360,6 +376,7 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
             path = repository / GOOD_SOURCE["dest"]
             path.parent.mkdir(parents=True)
             path.write_bytes(body)
@@ -377,13 +394,20 @@ class GateTests(unittest.TestCase):
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "SOURCES": str(sources_path),
-                    "GITHUB_STEP_SUMMARY": "",
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
                 "mirror.fetch_source", return_value=FetchResult("200", body)
             ):
                 self.assertEqual(0, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: NO CHANGE**", summary)
+            self.assertIn(
+                f"| SKIPPED | {GOOD_SOURCE['id']} | https://example.test/cp-cps.md | 200 | {len(body)} |",
+                summary,
+            )
+            self.assertIn(f"| skipped | {branch_before.split()[0][:12]} | - |", summary)
             self.assertIn("SKIP", stderr.getvalue())
             self.assertEqual(branch_before, git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout)
             self.assertEqual("", git(repository, "ls-remote", "--tags", str(remote)).stdout)
@@ -393,6 +417,7 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
             sources_path = write_sources(root, [GOOD_SOURCE])
             with mock.patch.dict(
                 os.environ,
@@ -400,7 +425,7 @@ class GateTests(unittest.TestCase):
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "SOURCES": str(sources_path),
-                    "GITHUB_STEP_SUMMARY": "",
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
@@ -409,8 +434,113 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(0, mirror.main())
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
             commit = branch.stdout.split()[0]
+            tag = tag_name(GOOD_SOURCE["id"], commit)
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: CHANGED**", summary)
+            self.assertNotIn("| FAILED |", summary)
+            self.assertIn(f"| NEW | {GOOD_SOURCE['id']} | https://example.test/cp-cps.md | 200 | {len(body)} |", summary)
+            self.assertIn(f"| tagged | {commit[:12]} | {tag} |", summary)
             tags = git(repository, "ls-remote", "--tags", str(remote))
-            self.assertIn(f"{commit}\trefs/tags/{tag_name(GOOD_SOURCE['id'], commit)}\n", tags.stdout)
+            self.assertIn(f"{commit}\trefs/tags/{tag}\n", tags.stdout)
+
+    def test_tag_push_failure_is_failed_without_new_row(self) -> None:
+        body = b"new content\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            hooks = root / "hooks"
+            hooks.mkdir()
+            hook = hooks / "pre-receive"
+            hook.write_text(
+                "#!/bin/sh\n"
+                "while read old new ref; do\n"
+                "  case \"$ref\" in\n"
+                "    refs/tags/*) exit 1 ;;\n"
+                "  esac\n"
+                "done\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            hook.chmod(0o755)
+            git(remote, "config", "core.hooksPath", str(hooks))
+            summary_path = root / "summary.md"
+            sources_path = write_sources(root, [GOOD_SOURCE])
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "REMOTE": "origin",
+                    "TARGET_BRANCH": "mirror-test",
+                    "SOURCES": str(sources_path),
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
+                },
+                clear=False,
+            ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                self.assertEqual(1, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED**", summary)
+            self.assertNotIn("| NEW |", summary)
+            self.assertIn("| FAILED |", summary)
+            branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
+            self.assertNotEqual("", branch.stdout)
+            self.assertEqual("", git(repository, "ls-remote", "--tags", str(remote)).stdout)
+
+    def test_skip_on_missing_remote_branch_uses_placeholder_commit(self) -> None:
+        body = b"published content\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            path = repository / GOOD_SOURCE["dest"]
+            path.parent.mkdir(parents=True)
+            path.write_bytes(body)
+            git(repository, "add", GOOD_SOURCE["dest"])
+            git(repository, "commit", "-m", "published")
+            summary_path = root / "summary.md"
+            sources_path = write_sources(root, [GOOD_SOURCE])
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "REMOTE": "origin",
+                    "TARGET_BRANCH": "mirror-test",
+                    "SOURCES": str(sources_path),
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
+                },
+                clear=False,
+            ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                self.assertEqual(0, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: NO CHANGE**", summary)
+            self.assertIn(f"| skipped | - | - |", summary)
+            self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout)
+
+    def test_aborted_run_renders_failed_summary_and_logs_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            summary_path = root / "summary.md"
+            sources_path = write_sources(root, [GOOD_SOURCE])
+            error = r"tag|name\bad"
+            with mock.patch("sys.stdout", new=io.StringIO()) as stdout, mock.patch.dict(
+                os.environ,
+                {
+                    "REMOTE": "origin",
+                    "TARGET_BRANCH": "mirror-test",
+                    "SOURCES": str(sources_path),
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
+                },
+                clear=False,
+            ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
+                "mirror.process_sources", side_effect=RuntimeError(error)
+            ):
+                self.assertEqual(1, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            escaped_error = r"tag\|name\\bad"
+            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 failed", summary)
+            self.assertIn(f"Run aborted: {escaped_error}", summary)
+            self.assertIn(f"Run aborted: {escaped_error}", stdout.getvalue())
 
     def test_partial_failure_is_reported_after_other_entries_are_processed(self) -> None:
         second = {**GOOD_SOURCE, "id": "missing", "dest": "cp-cps/missing.md"}
@@ -439,28 +569,87 @@ class GateTests(unittest.TestCase):
             self.assertIn(f"{commit}\trefs/tags/{tag_name(GOOD_SOURCE['id'], commit)}\n", tags.stdout)
             self.assertIn(GOOD_SOURCE["dest"] + "\n", tree.stdout)
             self.assertNotIn(second["dest"] + "\n", tree.stdout)
-            self.assertIn("| missing | https://example.test/cp-cps.md | 404 | - | `-` | failed |", stderr.getvalue())
+            self.assertIn(
+                "| FAILED | missing | https://example.test/cp-cps.md | 404 | - | `-` | failed | - | - |",
+                stderr.getvalue(),
+            )
 
 
 class SummaryRenderingTests(unittest.TestCase):
-    def test_summary_has_header_and_all_row_fields(self) -> None:
-        rows = [
+    def setUp(self) -> None:
+        self.rows = [
             SummaryRow(
-                "aescts-cp-cps-test",
-                "https://example.test/cp-cps.md",
+                "NEW",
+                "new-source",
+                "https://example.test/new|source.md",
                 "200",
                 "25",
-                "abc123",
+                "newhash",
                 "tagged",
-            )
+                "0123456789ab",
+                "dev/new-source/0123456789ab",
+            ),
+            SummaryRow(
+                "SKIPPED",
+                "same-source",
+                "https://example.test/same.md",
+                "200",
+                "25",
+                "samehash",
+                "skipped",
+                "fedcba987654",
+                "-",
+            ),
+            SummaryRow(
+                "FAILED",
+                "missing-source",
+                "https://example.test/missing.md",
+                "404",
+                "-",
+                "-",
+                "failed",
+                "-",
+                "-",
+            ),
         ]
-        summary = render_summary(rows, "origin", "mirror-dev")
+
+    def test_summary_has_outcome_identifiers_and_escaped_cells(self) -> None:
+        summary = render_summary(self.rows, "origin", "mirror-dev")
         self.assertIn("### CP/CPS mirror -> `mirror-dev` on `origin`", summary)
-        self.assertIn("| id | url | status | bytes | sha256 | action |", summary)
+        self.assertIn("**Result: FAILED** - 1 new, 1 skipped, 1 failed", summary)
         self.assertIn(
-            "| aescts-cp-cps-test | https://example.test/cp-cps.md | 200 | 25 | `abc123` | tagged |",
+            "| outcome | id | url | status | bytes | sha256 | action | commit | tag |",
             summary,
         )
+        self.assertIn(
+            r"| NEW | new-source | https://example.test/new\|source.md | 200 | 25 | `newhash` | tagged | 0123456789ab | dev/new-source/0123456789ab |",
+            summary,
+        )
+        self.assertIn(
+            "| SKIPPED | same-source | https://example.test/same.md | 200 | 25 | `samehash` | skipped | fedcba987654 | - |",
+            summary,
+        )
+        self.assertIn(
+            "| FAILED | missing-source | https://example.test/missing.md | 404 | - | `-` | failed | - | - |",
+            summary,
+        )
+
+        self.assertEqual(r"one\\\|two", mirror.escape_table_cell(r"one\|two"))
+
+    def test_headline_reports_changed_and_no_change(self) -> None:
+        self.assertEqual(
+            "**Result: CHANGED** - 1 new, 0 skipped, 0 failed",
+            run_headline([self.rows[0]]),
+        )
+        self.assertEqual(
+            "**Result: NO CHANGE** - 0 new, 1 skipped, 0 failed",
+            run_headline([self.rows[1]]),
+        )
+
+    def test_write_summary_logs_headline_to_stdout(self) -> None:
+        with mock.patch("sys.stdout", new=io.StringIO()) as stdout:
+            write_summary([self.rows[0]], "origin", "mirror-dev")
+        self.assertEqual("**Result: CHANGED** - 1 new, 0 skipped, 0 failed\n", stdout.getvalue())
 
 
 if __name__ == "__main__":

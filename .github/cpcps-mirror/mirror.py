@@ -49,12 +49,15 @@ class Source:
 class SummaryRow:
     """One row in the run summary."""
 
+    outcome: str
     id: str
     url: str
     status: str
     bytes: str
     sha256: str
     action: str
+    commit: str
+    tag: str
 
 
 @dataclass(frozen=True)
@@ -278,24 +281,78 @@ def fetch_source(source: Source) -> FetchResult:
         return FetchResult("request-error", None)
 
 
-def render_summary(rows: Iterable[SummaryRow], remote: str, target_branch: str) -> str:
+def escape_table_cell(value: str) -> str:
+    return value.replace("\\", r"\\").replace("|", r"\|")
+
+
+def escape_summary_line(value: str) -> str:
+    return escape_table_cell(" ".join(value.splitlines()))
+
+
+def run_headline(rows: Iterable[SummaryRow], *, aborted: bool = False) -> str:
+    rows = list(rows)
+    new_count = sum(row.outcome == "NEW" for row in rows)
+    skipped_count = sum(row.outcome == "SKIPPED" for row in rows)
+    failed_count = sum(row.outcome == "FAILED" for row in rows)
+    if aborted or failed_count:
+        result = "FAILED"
+    elif new_count:
+        result = "CHANGED"
+    else:
+        result = "NO CHANGE"
+    return f"**Result: {result}** - {new_count} new, {skipped_count} skipped, {failed_count} failed"
+
+
+def render_summary(
+    rows: Iterable[SummaryRow],
+    remote: str,
+    target_branch: str,
+    *,
+    aborted_error: str | None = None,
+) -> str:
+    rows = list(rows)
     lines = [
         f"### CP/CPS mirror -> `{target_branch}` on `{remote}`",
         "",
-        "| id | url | status | bytes | sha256 | action |",
-        "|---|---|---|---|---|---|",
+        run_headline(rows, aborted=aborted_error is not None),
     ]
+    if aborted_error is not None:
+        lines.extend(["", f"Run aborted: {escape_summary_line(aborted_error)}"])
+    lines.extend(
+        [
+            "",
+            "| outcome | id | url | status | bytes | sha256 | action | commit | tag |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+    )
     for row in rows:
-        # TODO(prod): Escape pipe characters in URL cells before rendering the Markdown table.
-        lines.append(
-            f"| {row.id} | {row.url} | {row.status} | {row.bytes} | "
-            f"`{row.sha256}` | {row.action} |"
-        )
+        cells = [
+            escape_table_cell(row.outcome),
+            escape_table_cell(row.id),
+            escape_table_cell(row.url),
+            escape_table_cell(row.status),
+            escape_table_cell(row.bytes),
+            f"`{escape_table_cell(row.sha256)}`",
+            escape_table_cell(row.action),
+            escape_table_cell(row.commit),
+            escape_table_cell(row.tag),
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
 
-def write_summary(rows: list[SummaryRow], remote: str, target_branch: str) -> None:
-    summary = render_summary(rows, remote, target_branch)
+def write_summary(
+    rows: list[SummaryRow],
+    remote: str,
+    target_branch: str,
+    *,
+    aborted_error: str | None = None,
+) -> None:
+    headline = run_headline(rows, aborted=aborted_error is not None)
+    summary = render_summary(rows, remote, target_branch, aborted_error=aborted_error)
+    print(headline)
+    if aborted_error is not None:
+        print(f"Run aborted: {escape_summary_line(aborted_error)}")
     print(summary, file=sys.stderr, end="")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -303,7 +360,7 @@ def write_summary(rows: list[SummaryRow], remote: str, target_branch: str) -> No
             stream.write(summary)
 
 
-def remote_base(repo: Path, remote: str, target_branch: str) -> str:
+def remote_base(repo: Path, remote: str, target_branch: str) -> tuple[str, bool]:
     result = run_git(
         repo,
         ["ls-remote", "--exit-code", "--heads", remote, f"refs/heads/{target_branch}"],
@@ -313,11 +370,11 @@ def remote_base(repo: Path, remote: str, target_branch: str) -> str:
         run_git(repo, ["fetch", "--no-tags", remote, f"refs/heads/{target_branch}"])
         base = run_git(repo, ["rev-parse", "FETCH_HEAD"]).stdout.decode().strip()
         log(f"target {remote}/{target_branch} exists at {base}")
-        return base
+        return base, True
     if result.returncode == 2:
         base = run_git(repo, ["rev-parse", "HEAD"]).stdout.decode().strip()
         log(f"target {remote}/{target_branch} does not exist; will create it from HEAD {base}")
-        return base
+        return base, False
     error = result.stderr.decode(errors="replace").strip()
     die(f"could not inspect {remote}/{target_branch}: {error}")
 
@@ -353,15 +410,18 @@ def process_sources(
     worktree: Path,
     sources: list[Source],
     rows: list[SummaryRow],
+    *,
+    target_branch_exists: bool = True,
 ) -> tuple[list[tuple[Source, str, str]], bool]:
     changed: list[tuple[Source, str, str]] = []
+    base_commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
     # TODO(prod): Decide whether one failed entry should block or partially publish a multi-entry manifest.
     failed = False
     for source in sources:
         result = fetch_source(source)
         if result.body is None:
             log(f"FAIL {source.id}: GET {source.url} returned {result.status}")
-            rows.append(SummaryRow(source.id, source.url, result.status, "-", "-", "failed"))
+            rows.append(SummaryRow("FAILED", source.id, source.url, result.status, "-", "-", "failed", "-", "-"))
             failed = True
             continue
 
@@ -373,7 +433,17 @@ def process_sources(
         if existing_blob_matches(worktree, "HEAD", source.dest, fetched_hash):
             log(f"SKIP {source.id}: {source.dest} unchanged (sha256 {fetched_hash})")
             rows.append(
-                SummaryRow(source.id, source.url, result.status, bytes_count, fetched_hash, "skipped")
+                SummaryRow(
+                    "SKIPPED",
+                    source.id,
+                    source.url,
+                    result.status,
+                    bytes_count,
+                    fetched_hash,
+                    "skipped",
+                    base_commit[:12] if target_branch_exists else "-",
+                    "-",
+                )
             )
             continue
 
@@ -405,7 +475,19 @@ def process_sources(
         commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
         validate_ref(repo, f"refs/tags/{tag_name(source.id, commit)}")
         log(f"COMMIT {source.id}: {source.dest} at {commit} (sha256 {fetched_hash})")
-        rows.append(SummaryRow(source.id, source.url, result.status, bytes_count, fetched_hash, "committed"))
+        rows.append(
+            SummaryRow(
+                "FAILED",
+                source.id,
+                source.url,
+                result.status,
+                bytes_count,
+                fetched_hash,
+                "committed",
+                "-",
+                "-",
+            )
+        )
         changed.append((source, fetched_hash, commit))
     return changed, failed
 
@@ -426,17 +508,30 @@ def run() -> int:
     sources = load_sources(sources_path)
     for source in sources:
         validate_ref(repository, f"refs/tags/{tag_name(source.id, '0' * 40)}")
-    base = remote_base(repository, remote, target_branch)
-
     rows: list[SummaryRow] = []
+    try:
+        base, target_branch_exists = remote_base(repository, remote, target_branch)
+    except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
+        aborted_error = str(error)
+        log(f"ERROR: {aborted_error}")
+        write_summary(rows, remote, target_branch, aborted_error=aborted_error)
+        return 1
+
     with tempfile.TemporaryDirectory(prefix="cpcps-mirror-") as temporary_directory:
         tmp_dir = Path(temporary_directory)
         worktree = tmp_dir / "worktree"
+        aborted_error: str | None = None
         try:
             run_git(repository, ["worktree", "add", "--detach", str(worktree), base])
             for source in sources:
                 validate_worktree_destination(worktree, source.dest)
-            changed, failed = process_sources(repository, worktree, sources, rows)
+            changed, failed = process_sources(
+                repository,
+                worktree,
+                sources,
+                rows,
+                target_branch_exists=target_branch_exists,
+            )
             if changed:
                 head_sha = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
                 push_and_verify(worktree, remote, target_branch, head_sha, changed)
@@ -445,6 +540,9 @@ def run() -> int:
                     run_git(worktree, ["push", remote, f"{commit}:refs/tags/{tag}"])
                     for row in rows:
                         if row.id == source.id and row.action == "committed":
+                            row.outcome = "NEW"
+                            row.commit = commit[:12]
+                            row.tag = tag
                             row.action = "tagged"
                             break
                     log(f"TAG {tag} -> {commit}")
@@ -455,9 +553,13 @@ def run() -> int:
                 return 1
             log("done")
             return 0
+        except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
+            aborted_error = str(error)
+            log(f"ERROR: {aborted_error}")
+            return 1
         finally:
             try:
-                write_summary(rows, remote, target_branch)
+                write_summary(rows, remote, target_branch, aborted_error=aborted_error)
             finally:
                 run_git(repository, ["worktree", "remove", "--force", str(worktree)], check=False)
                 run_git(repository, ["worktree", "prune"], check=False)
