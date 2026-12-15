@@ -16,6 +16,7 @@ skeleton reads `sources.json`; a later manifest adapter will replace that input.
 `id` and `dest` must be unique. A manifest adapter only has to emit this
 array.
 
+<!-- TODO(prod): Replace the development .pem stand-in URL with the published CP/CPS Markdown URL. -->
 ```json
 [
   {
@@ -84,8 +85,19 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/cpcps-mirror -
 
 ## TODO
 
-- Replace `sources.json` with an adapter that reads the real manifest.
-- Decide the real tag format; `dev/...` tags are placeholders.
-- Enable the hourly schedule once the real manifest adapter is in place.
-- Create Verified commits through the GitHub API instead of `git push`.
-- Allow the eventual `main` target branch after the workflow is ready.
+- Replace `sources.json` with an HTTPS manifest adapter that maps entries to `id`, `url`, and `dest`.
+- Replace the development `.pem` stand-in URL with the published CP/CPS Markdown URL.
+- Allow `main` for production, remove the `mirror-*` restriction, and forbid the workflow-hosting branch during development.
+- Remove the development-only push trigger before production.
+- Enable the hourly cron after the manifest adapter is ready.
+- Handle scheduled-workflow disablement after 60 days of inactivity and add failure alerting.
+- Use the manifest's CP/CPS version in the tag format.
+- Create verified bot commits through the GitHub API instead of local unsigned commits.
+- Decide whether one failed entry should block or partially publish a multi-entry manifest.
+- Include git stderr in `CalledProcessError` logs.
+- Assert the racer SHA and git stderr for non-fast-forward failures.
+- Assert the main-branch rejection text and that the remote has no `refs/heads/main`.
+- Set `core.hooksPath` explicitly in hook-based tests.
+- Escape pipe characters in URL cells before rendering the Markdown table.
+- Consider moving `actions/checkout` to a newer pinned major.
+- Later phase: use a GitHub App installation token so a `require PR` ruleset can name the App as its only bypass actor.

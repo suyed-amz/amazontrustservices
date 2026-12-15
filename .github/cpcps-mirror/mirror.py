@@ -22,6 +22,7 @@ from typing import Iterable, Iterator, Sequence
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+# TODO(prod): Replace sources.json with an HTTPS manifest adapter that maps entries to id, url, and dest.
 DEFAULT_SOURCES = SCRIPT_DIR / "sources.json"
 USER_AGENT = "cpcps-mirror/0.1"
 CONNECT_TIMEOUT_SECONDS = 15
@@ -30,6 +31,7 @@ MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# TODO(prod): Allow main for production, remove the mirror-* restriction, and forbid the workflow-hosting branch during development.
 TARGET_BRANCH_PATTERN = re.compile(r"^mirror-[A-Za-z0-9._/-]+$")
 ALLOWED_DESTINATION_TOP_LEVELS = frozenset({"cp-cps"})
 
@@ -108,6 +110,7 @@ def die(message: str) -> None:
 
 
 def tag_name(source_id: str, commit: str) -> str:
+    # TODO(prod): Use the manifest's CP/CPS version in the tag format.
     return f"dev/{source_id}/{commit[:12]}"
 
 
@@ -283,6 +286,7 @@ def render_summary(rows: Iterable[SummaryRow], remote: str, target_branch: str) 
         "|---|---|---|---|---|---|",
     ]
     for row in rows:
+        # TODO(prod): Escape pipe characters in URL cells before rendering the Markdown table.
         lines.append(
             f"| {row.id} | {row.url} | {row.status} | {row.bytes} | "
             f"`{row.sha256}` | {row.action} |"
@@ -351,6 +355,7 @@ def process_sources(
     rows: list[SummaryRow],
 ) -> tuple[list[tuple[Source, str, str]], bool]:
     changed: list[tuple[Source, str, str]] = []
+    # TODO(prod): Decide whether one failed entry should block or partially publish a multi-entry manifest.
     failed = False
     for source in sources:
         result = fetch_source(source)
@@ -375,6 +380,7 @@ def process_sources(
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(body)
         run_git(worktree, ["add", "--", source.dest])
+        # TODO(prod): Create verified bot commits through the GitHub API instead of local unsigned commits.
         run_git(
             worktree,
             [
@@ -461,6 +467,7 @@ def main() -> int:
     try:
         return run()
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
+        # TODO(prod): Include git stderr in CalledProcessError logs.
         log(f"ERROR: {error}")
         return 1
 

@@ -9,9 +9,11 @@ on:
         default: mirror-dev
   # Dispatch only works once this file is on the default branch, so pushing
   # the development branch also runs it.
+  # TODO(prod): Remove this development-only push trigger before production.
   push:
     branches: [mirror-skeleton]
-  # TODO: enable the hourly poll once the real manifest adapter is in place.
+  # TODO(prod): Enable the hourly cron after the manifest adapter is ready.
+  # TODO(prod): Handle scheduled-workflow disablement after 60 days of inactivity and alert failures.
   # schedule:
   #   - cron: "17 * * * *"
 
@@ -29,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # TODO(prod): Consider moving actions/checkout to a newer pinned major.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0

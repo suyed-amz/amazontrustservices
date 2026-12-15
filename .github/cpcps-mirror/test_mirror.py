@@ -260,6 +260,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual("", branch.stdout)
             self.assertEqual("", tags.stdout)
 
+    # TODO(prod): Assert the racer SHA and git stderr for non-fast-forward failures.
     def test_non_fast_forward_push_is_rejected_without_tags(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -291,6 +292,7 @@ class GateTests(unittest.TestCase):
             tags = git(repository, "ls-remote", "--tags", str(remote))
             self.assertEqual("", tags.stdout)
 
+    # TODO(prod): Assert the main-branch rejection text and that the remote has no refs/heads/main.
     def test_main_target_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -327,6 +329,7 @@ class GateTests(unittest.TestCase):
             alternate_sha = git(racer, "rev-parse", "HEAD").stdout.strip()
             git(racer, "remote", "set-url", "origin", str(remote))
             git(racer, "push", "origin", f"{alternate_sha}:refs/heads/race-object")
+            # TODO(prod): Set core.hooksPath explicitly in hook-based tests.
             hook = remote / "hooks" / "post-receive"
             hook.write_text(f"#!/bin/sh\ngit update-ref refs/heads/mirror-test {alternate_sha}\n", encoding="utf-8")
             hook.chmod(0o755)
