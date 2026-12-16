@@ -10,7 +10,7 @@ skeleton reads `sources.json`; a later manifest adapter will replace that input.
 | Field  | Meaning |
 | ------ | ------- |
 | `id`   | Stable identifier. Letters, digits, `.`, `_`, `-`. Used in commit and tag names. |
-| `url`  | HTTPS URL of the published file. Responses must be HTTP 200, use no unexpected `Content-Encoding`, and be at most 10 MiB. |
+| `url`  | HTTPS URL of the published file. Responses must be HTTP 200, use no unexpected `Content-Encoding`, not be `text/html`, use `Content-Length` or chunked framing, contain a non-empty body, match `Content-Length` when present, and be at most 10 MiB. |
 | `dest` | Repository-relative path under the approved `cp-cps/` folder. The path cannot contain `.`, `..`, empty, or `.git` segments, and cannot traverse a symlink. |
 
 `id` and `dest` must be unique. A manifest adapter only has to emit this
@@ -65,7 +65,7 @@ change is made deliberately.
 The run summary starts with a headline and then renders one row per source:
 
 ```text
-**Result: CHANGED** - 1 new, 0 skipped, 0 failed
+**Result: CHANGED** - 1 new, 0 skipped, 0 retagged, 0 failed
 
 | outcome | id | url | status | bytes | sha256 | action | commit | tag |
 |---|---|---|---|---|---|---|---|---|
@@ -74,11 +74,17 @@ The run summary starts with a headline and then renders one row per source:
 
 `NEW` means the file was committed, pushed, and tagged in this run. `SKIPPED`
 means the fetched blob matches the target branch, or the base commit it would
-be created from; its `commit` cell identifies that commit, or is `-` when the
-target branch does not exist. Its `tag` cell is always `-`. `FAILED` means the
-source could not be published; both identifier cells are `-`. Pipe and
-backslash characters are escaped for Markdown tables. The headline is also
-written to stdout.
+be created from. Its `commit` cell identifies that target or base commit, or is
+`-` when the target branch does not exist, and its `tag` cell is `-`. When the
+target branch exists, a skipped source is eligible for tag recovery only when its
+last destination commit was authored and committed by the bot identity with the
+expected mirror commit message. `RETAGGED` means the fetched blob was unchanged
+and a missing tag for that bot-authored destination commit was pushed. A run
+containing only recovered tags uses a `**Result: RETAGGED**` headline. `FAILED`
+means the source could not be published, a tag-recovery lookup (`git log` or
+`git show`) failed, a tag could not be inspected, or a recovered tag could not
+be pushed; both identifier cells are `-`. Pipe and backslash characters are
+escaped for Markdown tables. The headline is also written to stdout.
 
 ## Running
 

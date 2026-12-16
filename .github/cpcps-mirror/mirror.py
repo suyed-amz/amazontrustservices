@@ -68,6 +68,16 @@ class FetchResult:
     body: bytes | None
 
 
+@dataclass
+class RetagCandidate:
+    """A skipped source whose bot-authored commit is missing its remote tag."""
+
+    source: Source
+    commit: str
+    tag: str
+    row: SummaryRow
+
+
 class HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Follow redirects only when the next URL remains HTTPS."""
 
@@ -255,14 +265,23 @@ def fetch_source(source: Source) -> FetchResult:
                 if encoding not in {"", "identity"}:
                     log(f"request error for {source.id}: unexpected Content-Encoding {encoding}")
                     return FetchResult("unexpected-content-encoding", None)
+                if response.headers.get_content_type() == "text/html":
+                    log(f"request error for {source.id}: unexpected Content-Type text/html")
+                    return FetchResult("unexpected-content-type", None)
                 content_length = response.headers.get("Content-Length")
+                expected_length: int | None = None
                 if content_length is not None:
                     try:
-                        if int(content_length) > MAX_RESPONSE_BYTES:
+                        expected_length = int(content_length)
+                        if expected_length < 0:
+                            raise ValueError
+                        if expected_length > MAX_RESPONSE_BYTES:
                             return FetchResult("response-too-large", None)
                     except ValueError:
                         log(f"request error for {source.id}: invalid Content-Length")
                         return FetchResult("invalid-content-length", None)
+                elif not getattr(response, "chunked", False):
+                    return FetchResult("unframed-body", None)
                 chunks: list[bytes] = []
                 total = 0
                 while True:
@@ -273,7 +292,16 @@ def fetch_source(source: Source) -> FetchResult:
                     if total > MAX_RESPONSE_BYTES:
                         return FetchResult("response-too-large", None)
                     chunks.append(chunk)
-                return FetchResult(status, b"".join(chunks))
+                body = b"".join(chunks)
+                if not body:
+                    return FetchResult("empty-body", None)
+                if expected_length is not None and len(body) != expected_length:
+                    log(
+                        f"request error for {source.id}: incomplete body, "
+                        f"got {len(body)} of {expected_length} bytes"
+                    )
+                    return FetchResult("incomplete-body", None)
+                return FetchResult(status, body)
     except urllib.error.HTTPError as error:
         return FetchResult(str(error.code), None)
     except Exception as error:
@@ -294,14 +322,20 @@ def run_headline(rows: Iterable[SummaryRow], *, aborted: bool = False) -> str:
     rows = list(rows)
     new_count = sum(row.outcome == "NEW" for row in rows)
     skipped_count = sum(row.outcome == "SKIPPED" for row in rows)
+    retagged_count = sum(row.outcome == "RETAGGED" for row in rows)
     failed_count = sum(row.outcome == "FAILED" for row in rows)
     if aborted or failed_count:
         result = "FAILED"
     elif new_count:
         result = "CHANGED"
+    elif retagged_count:
+        result = "RETAGGED"
     else:
         result = "NO CHANGE"
-    return f"**Result: {result}** - {new_count} new, {skipped_count} skipped, {failed_count} failed"
+    return (
+        f"**Result: {result}** - {new_count} new, {skipped_count} skipped, "
+        f"{retagged_count} retagged, {failed_count} failed"
+    )
 
 
 def render_summary(
@@ -412,9 +446,11 @@ def process_sources(
     sources: list[Source],
     rows: list[SummaryRow],
     *,
+    remote: str,
     target_branch_exists: bool = True,
-) -> tuple[list[tuple[Source, str, str]], bool]:
+) -> tuple[list[tuple[Source, str, str]], list[RetagCandidate], bool]:
     changed: list[tuple[Source, str, str]] = []
+    retags: list[RetagCandidate] = []
     base_commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
     # TODO(prod): Decide whether one failed entry should block or partially publish a multi-entry manifest.
     failed = False
@@ -433,19 +469,85 @@ def process_sources(
         bytes_count = str(len(body))
         if existing_blob_matches(worktree, "HEAD", source.dest, fetched_hash):
             log(f"SKIP {source.id}: {source.dest} unchanged (sha256 {fetched_hash})")
-            rows.append(
-                SummaryRow(
-                    "SKIPPED",
-                    source.id,
-                    source.url,
-                    result.status,
-                    bytes_count,
-                    fetched_hash,
-                    "skipped",
-                    base_commit[:12] if target_branch_exists else "-",
-                    "-",
-                )
+            row = SummaryRow(
+                "SKIPPED",
+                source.id,
+                source.url,
+                result.status,
+                bytes_count,
+                fetched_hash,
+                "skipped",
+                base_commit[:12] if target_branch_exists else "-",
+                "-",
             )
+            rows.append(row)
+            if target_branch_exists:
+                last_commit_result = run_git(
+                    worktree,
+                    ["log", "-1", "--format=%H", "HEAD", "--", source.dest],
+                    check=False,
+                )
+                if last_commit_result.returncode != 0:
+                    row.outcome = "FAILED"
+                    row.status = "tag-recovery-error"
+                    row.action = "tag-recovery"
+                    row.commit = "-"
+                    row.tag = "-"
+                    failed = True
+                    log(f"FAIL {source.id}: could not find the last destination commit")
+                    continue
+                last_commit = last_commit_result.stdout.decode().strip()
+                if last_commit:
+                    commit_result = run_git(
+                        worktree,
+                        ["show", "-s", "--format=%ae%x00%ce%x00%s", last_commit],
+                        check=False,
+                    )
+                    if commit_result.returncode != 0:
+                        row.outcome = "FAILED"
+                        row.status = "tag-recovery-error"
+                        row.action = "tag-recovery"
+                        row.commit = "-"
+                        row.tag = "-"
+                        failed = True
+                        log(f"FAIL {source.id}: could not inspect destination commit {last_commit}")
+                        continue
+                    try:
+                        author, committer, subject = (
+                            commit_result.stdout.decode(errors="replace")
+                            .rstrip("\n")
+                            .split("\x00", 2)
+                        )
+                    except ValueError:
+                        row.outcome = "FAILED"
+                        row.status = "tag-recovery-error"
+                        row.action = "tag-recovery"
+                        row.commit = "-"
+                        row.tag = "-"
+                        failed = True
+                        log(f"FAIL {source.id}: could not parse destination commit {last_commit}")
+                        continue
+                    expected_subject = f"mirror: update {source.id} (sha256 {fetched_hash[:12]})"
+                    if author == BOT_EMAIL and committer == BOT_EMAIL and subject == expected_subject:
+                        tag = tag_name(source.id, last_commit)
+                        tag_result = run_git(
+                            worktree,
+                            ["ls-remote", "--exit-code", "--tags", remote, f"refs/tags/{tag}"],
+                            check=False,
+                        )
+                        if tag_result.returncode == 0:
+                            pass
+                        elif tag_result.returncode == 2:
+                            retags.append(RetagCandidate(source, last_commit, tag, row))
+                        else:
+                            row.outcome = "FAILED"
+                            row.status = "tag-check-error"
+                            row.action = "tag-check"
+                            row.commit = "-"
+                            row.tag = "-"
+                            failed = True
+                            error = tag_result.stderr.decode(errors="replace").strip()
+                            log(f"FAIL {source.id}: could not inspect tag {tag}: {error}")
             continue
 
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -490,7 +592,7 @@ def process_sources(
             )
         )
         changed.append((source, fetched_hash, commit))
-    return changed, failed
+    return changed, retags, failed
 
 
 def run() -> int:
@@ -531,11 +633,12 @@ def run() -> int:
             run_git(repository, ["worktree", "add", "--detach", str(worktree), base])
             for source in sources:
                 validate_worktree_destination(worktree, source.dest)
-            changed, failed = process_sources(
+            changed, retags, failed = process_sources(
                 repository,
                 worktree,
                 sources,
                 rows,
+                remote=remote,
                 target_branch_exists=target_branch_exists,
             )
             if changed:
@@ -552,7 +655,24 @@ def run() -> int:
                             row.action = "tagged"
                             break
                     log(f"TAG {tag} -> {commit}")
-            else:
+            for candidate in retags:
+                try:
+                    run_git(worktree, ["push", remote, f"{candidate.commit}:refs/tags/{candidate.tag}"])
+                except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
+                    candidate.row.outcome = "FAILED"
+                    candidate.row.status = "tag-push-error"
+                    candidate.row.action = "tag-push"
+                    candidate.row.commit = "-"
+                    candidate.row.tag = "-"
+                    failed = True
+                    log(f"FAIL {candidate.source.id}: could not push tag {candidate.tag}: {error}")
+                    continue
+                candidate.row.outcome = "RETAGGED"
+                candidate.row.commit = candidate.commit[:12]
+                candidate.row.tag = candidate.tag
+                candidate.row.action = "retagged"
+                log(f"RETAG {candidate.tag} -> {candidate.commit}")
+            if not changed and not retags:
                 log("no changes; nothing pushed")
             if failed:
                 log("ERROR: one or more entries failed; see summary")

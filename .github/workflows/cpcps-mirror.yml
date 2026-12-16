@@ -42,4 +42,4 @@ jobs:
         env:
           REMOTE: origin
           TARGET_BRANCH: ${{ inputs.target_branch || 'mirror-dev' }}
-        run: python3 .github/cpcps-mirror/mirror.py
+        run: exec python3 .github/cpcps-mirror/mirror.py
