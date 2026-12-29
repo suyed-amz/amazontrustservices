@@ -433,7 +433,9 @@ def first_archive_commit(worktree: Path, base: str) -> str | None:
         check=False,
     )
     if result.returncode != 0:
-        return None
+        error = result.stderr.decode(errors="replace").strip()
+        detail = f": {error}" if error else ""
+        raise RuntimeError(f"git log failed{detail}")
     commits = result.stdout.decode().split()
     return commits[0] if commits else None
 
@@ -1008,24 +1010,36 @@ def run() -> int:
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
         aborted_error = error_message(error)
         log(f"ERROR: {aborted_error}")
-        write_summary(
-            rows,
-            remote,
-            target_branch,
-            aborted_error=aborted_error,
-            archive_summary=archive_summary,
-        )
+        try:
+            write_summary(
+                rows,
+                remote,
+                target_branch,
+                aborted_error=aborted_error,
+                archive_summary=archive_summary,
+            )
+        except Exception as summary_error:
+            log(
+                "WARNING: could not write job summary: "
+                f"{error_message(summary_error)}"
+            )
         return 1
     except BaseException as error:
         aborted_error = error_message(error)
         log(f"ERROR: {aborted_error}")
-        write_summary(
-            rows,
-            remote,
-            target_branch,
-            aborted_error=aborted_error,
-            archive_summary=archive_summary,
-        )
+        try:
+            write_summary(
+                rows,
+                remote,
+                target_branch,
+                aborted_error=aborted_error,
+                archive_summary=archive_summary,
+            )
+        except Exception as summary_error:
+            log(
+                "WARNING: could not write job summary: "
+                f"{error_message(summary_error)}"
+            )
         raise
 
     with tempfile.TemporaryDirectory(prefix="ats-mirror-") as temporary_directory:
@@ -1038,6 +1052,7 @@ def run() -> int:
         processed = False
         pushed = False
         failed = False
+        result = 0
         try:
             run_git(repository, ["worktree", "add", "--detach", str(worktree), base])
             target_archive_hash = blob_sha256_or_none(worktree, "HEAD", ARCHIVE_DEST)
@@ -1101,28 +1116,40 @@ def run() -> int:
                 log("no changes; nothing pushed")
             if failed:
                 log("ERROR: one or more entries failed; see summary")
-                return 1
-            log("done")
-            return 0
+                result = 1
+            else:
+                log("done")
         except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
             aborted_error = error_message(error)
             log(f"ERROR: {aborted_error}")
-            return 1
+            result = 1
         except BaseException as error:
             aborted_error = error_message(error)
             raise
         finally:
             try:
                 if target_archive_read:
+                    archive_commit = first_archive_commit(worktree, base)
                     archive_summary = archive_summary_line(
                         rendered_archive_hash,
                         target_archive_hash,
                         len(manifest.archive_entries),
                         processed=processed,
-                        commit=first_archive_commit(worktree, base),
+                        commit=archive_commit,
                         pushed=pushed,
                         run_failed=failed or aborted_error is not None,
                     )
+            except Exception as error:
+                archive_summary = (
+                    "archive.json: NOT VERIFIED - could not determine the archive commit"
+                )
+                log(
+                    "WARNING: could not determine archive commit: "
+                    f"{error_message(error)}"
+                )
+
+            summary_failed = False
+            try:
                 write_summary(
                     rows,
                     remote,
@@ -1130,9 +1157,32 @@ def run() -> int:
                     aborted_error=aborted_error,
                     archive_summary=archive_summary,
                 )
-            finally:
+            except Exception as error:
+                summary_failed = True
+                log(
+                    "WARNING: could not write job summary: "
+                    f"{error_message(error)}"
+                )
+
+            # Summary evidence is required for a clean run; cleanup is best effort.
+            if summary_failed and aborted_error is None:
+                result = 1
+            try:
                 run_git(repository, ["worktree", "remove", "--force", str(worktree)], check=False)
+            except Exception as error:
+                log(
+                    "WARNING: could not remove temporary worktree: "
+                    f"{error_message(error)}"
+                )
+            try:
                 run_git(repository, ["worktree", "prune"], check=False)
+            except Exception as error:
+                log(
+                    "WARNING: could not prune worktrees: "
+                    f"{error_message(error)}"
+                )
+
+        return result
 
 
 def main() -> int:

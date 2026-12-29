@@ -116,9 +116,17 @@ report one archive line after the results table:
   commits are not supported yet` when only the archive changed. The run exits
   as it would without the archive change. When a Markdown entry failed, the
   line says `no Markdown was mirrored` instead.
+- `NOT VERIFIED - could not determine the archive commit` when archive-state
+  lookup fails. The archive line is indeterminate rather than claiming PENDING
+  or UPDATED.
 - `NOT EVALUATED` when the run stops before the target branch's
   `archive.json` is read, or before the entries are processed when the archive
   differs.
+
+A summary-write failure is fatal when no primary run error exists because the
+summary is the operator's evidence. Cleanup failures only emit warnings and do
+not change the run result. If a primary error exists, it always propagates even
+when archive-state, summary, or cleanup finalization also fails.
 
 ## Run summary
 

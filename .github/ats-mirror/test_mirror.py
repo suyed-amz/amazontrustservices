@@ -802,6 +802,170 @@ class ArchiveSummaryRunTests(unittest.TestCase):
             self.assertNotIn("PENDING", summary)
 
 
+class FinalizerRunTests(unittest.TestCase):
+    def manifest(self) -> mirror.Manifest:
+        return manifest_for_sources([GOOD_SOURCE])
+
+    def fetch(self, _source: Source, **_kwargs: object) -> FetchResult:
+        return FetchResult("200", b"published content\n")
+
+    def test_push_failure_and_summary_failure_preserve_push_error(self) -> None:
+        manifest = self.manifest()
+        original_process_sources = mirror.process_sources
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+
+            def process_and_advance(repo, worktree, sources, rows, **kwargs):
+                result = original_process_sources(repo, worktree, sources, rows, **kwargs)
+                advance_remote(root, repository, remote)
+                return result
+
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                manifest,
+                self.fetch,
+                extra_patches=(
+                    mock.patch(
+                        "mirror.process_sources", side_effect=process_and_advance
+                    ),
+                    mock.patch(
+                        "mirror.write_summary",
+                        side_effect=OSError("summary unavailable"),
+                    ),
+                ),
+            )
+            self.assertEqual(1, code)
+            self.assertIn("ERROR:", stderr)
+            self.assertIn("push", stderr.lower())
+            self.assertIn(
+                "WARNING: could not write job summary: summary unavailable", stderr
+            )
+
+    def test_system_exit_preserves_message_and_prune_runs_after_remove_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            cleanup_calls: list[str] = []
+            real_run_git = mirror.run_git
+
+            def fail_remove(repo: Path, args, *, check: bool = True):
+                if list(args[:3]) == ["worktree", "remove", "--force"]:
+                    cleanup_calls.append("remove")
+                    raise OSError("remove unavailable")
+                if list(args[:2]) == ["worktree", "prune"]:
+                    cleanup_calls.append("prune")
+                return real_run_git(repo, args, check=check)
+
+            with self.assertRaises(SystemExit) as raised:
+                run_main(
+                    root,
+                    repository,
+                    self.manifest(),
+                    self.fetch,
+                    extra_patches=(
+                        mock.patch(
+                            "mirror.process_sources", side_effect=SystemExit(23)
+                        ),
+                        mock.patch("mirror.run_git", side_effect=fail_remove),
+                    ),
+                )
+            self.assertEqual(23, raised.exception.code)
+            self.assertEqual(["remove", "prune"], cleanup_calls)
+
+    def test_keyboard_interrupt_survives_summary_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            with self.assertRaises(KeyboardInterrupt):
+                run_main(
+                    root,
+                    repository,
+                    self.manifest(),
+                    self.fetch,
+                    extra_patches=(
+                        mock.patch(
+                            "mirror.process_sources", side_effect=KeyboardInterrupt
+                        ),
+                        mock.patch(
+                            "mirror.write_summary",
+                            side_effect=OSError("summary unavailable"),
+                        ),
+                    ),
+                )
+
+    def test_archive_lookup_failure_reports_not_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            code, stdout, _stderr, summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(
+                    mock.patch(
+                        "mirror.first_archive_commit",
+                        side_effect=OSError("log unavailable"),
+                    ),
+                ),
+            )
+            self.assertEqual(0, code)
+            expected = (
+                "archive.json: NOT VERIFIED - could not determine the archive commit"
+            )
+            self.assertIn(expected, stdout)
+            self.assertIn(expected, summary)
+            self.assertNotIn("PENDING", summary)
+            self.assertNotIn("UPDATED", summary)
+
+    def test_summary_failure_makes_successful_run_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(
+                    mock.patch(
+                        "mirror.write_summary",
+                        side_effect=OSError("summary unavailable"),
+                    ),
+                ),
+            )
+            self.assertEqual(1, code)
+            self.assertIn(
+                "WARNING: could not write job summary: summary unavailable", stderr
+            )
+
+    def test_cleanup_failure_keeps_success_and_logs_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            real_run_git = mirror.run_git
+
+            def fail_remove(repo: Path, args, *, check: bool = True):
+                if list(args[:3]) == ["worktree", "remove", "--force"]:
+                    raise OSError("remove unavailable")
+                return real_run_git(repo, args, check=check)
+
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(mock.patch("mirror.run_git", side_effect=fail_remove),),
+            )
+            self.assertEqual(0, code)
+            self.assertIn(
+                "WARNING: could not remove temporary worktree: remove unavailable",
+                stderr,
+            )
+
+
 class HashIntegrityTests(unittest.TestCase):
     def test_manifest_sha256_mismatch_fails_before_commit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
