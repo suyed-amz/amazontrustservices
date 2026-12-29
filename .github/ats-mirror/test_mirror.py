@@ -115,7 +115,10 @@ def add_bot_source_commit(
     return git(repository, "rev-parse", "HEAD").stdout.strip()
 
 
-def manifest_for_sources(sources: list[dict[str, str]]) -> mirror.Manifest:
+def manifest_for_sources(
+    sources: list[dict[str, str]],
+    archive_entries: tuple[mirror.ManifestEntry, ...] = (),
+) -> mirror.Manifest:
     live_entries = tuple(
         mirror.ManifestEntry(
             source["id"],
@@ -130,7 +133,7 @@ def manifest_for_sources(sources: list[dict[str, str]]) -> mirror.Manifest:
     return mirror.Manifest(
         "ats",
         live_entries,
-        (),
+        archive_entries,
         tuple(
             Source(
                 source["id"],
@@ -483,6 +486,22 @@ class ManifestAdapterTests(unittest.TestCase):
                 )
                 self.assertTrue(source_url.startswith("https://www.amazontrust.com/prod/"))
 
+        archive = mirror.ManifestEntry(
+            "one", "1", "2026-01-01", ".evil.example/x", ":8443/x", "a" * 64
+        )
+        rendered = mirror.render_archive(
+            mirror.Manifest("ats", (), (archive,), ()), base_url
+        )
+        archive_row = json.loads(rendered)["artifacts"]["cpCps"][0]
+        self.assertEqual(
+            ("https", "www.amazontrust.com", 443),
+            mirror.url_origin(archive_row["pdf"]),
+        )
+        self.assertEqual(
+            ("https", "www.amazontrust.com", 443),
+            mirror.url_origin(archive_row["md"]),
+        )
+
     def test_manifest_requires_live_markdown_hash(self) -> None:
         raw = self.manifest()
         raw["entities"]["ats"]["artifacts"]["cpCps"]["live"][0].pop("md")
@@ -525,9 +544,12 @@ class ManifestAdapterTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     mirror.fetch_manifest("https://www.amazontrust.com/prod/")
 
-    def test_destination_errors_are_contextual(self) -> None:
+    def test_destination_and_archive_version_errors_are_contextual(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported artifact type"):
             mirror.destination_for("unknown", mirror.ManifestEntry("one", "1", "date", None, None, None))
+        entry = mirror.ManifestEntry("one", "not.numeric", "date", None, None, None)
+        with self.assertRaisesRegex(ValueError, "archive entry one.*not.numeric"):
+            mirror.render_archive(mirror.Manifest("ats", (), (entry,), ()), "https://www.amazontrust.com")
 
     def test_cross_origin_redirect_is_rejected(self) -> None:
         handler = HttpsRedirectHandler(("https", "example.test", 443))
@@ -603,6 +625,328 @@ class HashIntegrityTests(unittest.TestCase):
             self.assertEqual([], retags)
             self.assertEqual("sha256-mismatch", rows[0].status)
             self.assertEqual("base\n", (repository / "README.md").read_text(encoding="utf-8"))
+
+
+class ArchiveTests(unittest.TestCase):
+    def archive_manifest(self) -> mirror.Manifest:
+        entries = (
+            mirror.ManifestEntry("zeta", "2.7", "2026-01-15", "/zeta.pdf", "/zeta.md", "z" * 64),
+            mirror.ManifestEntry("alpha", "2.10", "2026-02-15", None, "/alpha-2.10.md", "a" * 64),
+            mirror.ManifestEntry("alpha", "2.7", "2026-01-01", "/alpha.pdf", None, None),
+        )
+        return mirror.Manifest("ats", (), entries, ())
+
+    def test_archive_is_sorted_and_contains_full_urls_without_hashes(self) -> None:
+        rendered = mirror.render_archive(self.archive_manifest(), "https://www.amazontrust.com/dev/")
+        parsed = json.loads(rendered)
+        self.assertEqual(1, parsed["schemaVersion"])
+        self.assertEqual(
+            [
+                {"id": "alpha", "version": "2.7", "effectiveDate": "2026-01-01", "pdf": "https://www.amazontrust.com/dev/alpha.pdf"},
+                {"id": "alpha", "version": "2.10", "effectiveDate": "2026-02-15", "md": "https://www.amazontrust.com/dev/alpha-2.10.md"},
+                {"id": "zeta", "version": "2.7", "effectiveDate": "2026-01-15", "pdf": "https://www.amazontrust.com/dev/zeta.pdf", "md": "https://www.amazontrust.com/dev/zeta.md"},
+            ],
+            parsed["artifacts"]["cpCps"],
+        )
+        self.assertNotIn("sha256", rendered.decode("utf-8"))
+        self.assertTrue(rendered.endswith(b"\n"))
+
+    def test_archive_rejects_off_origin_urls(self) -> None:
+        entry = mirror.ManifestEntry("one", "1", "2026-01-01", "/one.pdf", None, None)
+        manifest = mirror.Manifest("ats", (), (entry,), ())
+        with mock.patch("mirror.join_website_path", return_value="https://evil.example/one.pdf"):
+            with self.assertRaisesRegex(ValueError, "outside the base URL origin"):
+                mirror.render_archive(manifest, "https://www.amazontrust.com")
+
+    def test_archive_rendering_is_deterministic(self) -> None:
+        manifest = self.archive_manifest()
+        reordered = mirror.Manifest(
+            manifest.entity,
+            manifest.live_entries,
+            tuple(reversed(manifest.archive_entries)),
+            manifest.live_sources,
+        )
+        first = mirror.render_archive(manifest, BASE_URL)
+        second = mirror.render_archive(reordered, BASE_URL)
+        self.assertEqual(first, second)
+
+    def test_markdown_and_archive_are_verified_in_one_commit(self) -> None:
+        body = b"published\n"
+        archive = b'{"schemaVersion": 1}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            source = Source(
+                "one",
+                "https://example.test/one.md",
+                "cp-cps/one.md",
+                hashlib.sha256(body).hexdigest(),
+                "2.7",
+                "2026-01-15",
+            )
+            rows: list[SummaryRow] = []
+            with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                changed, retags, failed = mirror.process_sources(
+                    repository,
+                    repository,
+                    [source],
+                    rows,
+                    remote=str(remote),
+                    target_branch_exists=False,
+                    archive_content=archive,
+                )
+            self.assertFalse(failed)
+            self.assertEqual(1, len(changed))
+            commit = git(repository, "rev-parse", "HEAD").stdout.strip()
+            self.assertEqual(archive, git(repository, "show", f"{commit}:{mirror.ARCHIVE_DEST}").stdout.encode())
+            self.assertIn("Version: 2.7", git(repository, "show", "-s", "--format=%B", commit).stdout)
+            self.assertIn("Effective date: 2026-01-15", git(repository, "show", "-s", "--format=%B", commit).stdout)
+
+    def test_commit_metadata_replaces_control_characters(self) -> None:
+        body = b"published\n"
+        source = Source(
+            "one",
+            "https://example.test/one.md",
+            "cp-cps/one.md",
+            hashlib.sha256(body).hexdigest(),
+            "2.7\n::warning",
+            "2026-01-15\r",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                changed, _retags, failed = mirror.process_sources(
+                    repository,
+                    repository,
+                    [source],
+                    [],
+                    remote=str(remote),
+                    target_branch_exists=False,
+                )
+            self.assertFalse(failed)
+            self.assertEqual(1, len(changed))
+            message = git(repository, "show", "-s", "--format=%B", "HEAD").stdout
+            self.assertIn("Version: 2.7 ::warning", message)
+            self.assertIn("Effective date: 2026-01-15", message)
+            self.assertNotIn("Effective date: 2026-01-15\r", message)
+            self.assertNotIn("Version: 2.7\n::warning", message)
+
+    def test_workflow_commits_archive_with_changed_markdown(self) -> None:
+        body = b"published\n"
+        source = Source(
+            "one",
+            "https://www.amazontrust.com/one.md",
+            "cp-cps/one.md",
+            hashlib.sha256(body).hexdigest(),
+            "2.7",
+            "2026-01-15",
+        )
+        manifest = mirror.Manifest(
+            "ats",
+            (mirror.ManifestEntry("one", "2.7", "2026-01-15", None, "/one.md", source.expected_sha256),),
+            (mirror.ManifestEntry("one", "2.6", "2025-01-15", "/one.pdf", None, None),),
+            (source,),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "REMOTE": "origin",
+                        "TARGET_BRANCH": "mirror-test",
+                        "BASE_URL": BASE_URL,
+                        "GITHUB_STEP_SUMMARY": str(summary_path),
+                    },
+                    clear=False,
+                ),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
+                mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)) as fetch_source_mock,
+            ):
+                self.assertEqual(0, mirror.main())
+            self.assertEqual(
+                [("https", "www.amazontrust.com", 443)],
+                [call.kwargs["allowed_origin"] for call in fetch_source_mock.call_args_list],
+            )
+            commit = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout.split()[0]
+            changed_files = git(repository, "diff-tree", "--no-commit-id", "--name-only", "-r", commit).stdout.splitlines()
+            self.assertEqual([mirror.ARCHIVE_DEST, "cp-cps/one.md"], changed_files)
+            tag = mirror.tag_name("one", commit)
+            self.assertIn(f"{commit}\trefs/tags/{tag}\n", git(repository, "ls-remote", "--tags", str(remote)).stdout)
+            remote_body = git(remote, "show", f"{commit}:cp-cps/one.md").stdout.encode()
+            self.assertEqual(source.expected_sha256, hashlib.sha256(remote_body).hexdigest())
+            self.assertEqual(
+                '{\n  "schemaVersion": 1,\n  "artifacts": {\n    "cpCps": [\n      {\n        "id": "one",\n        "version": "2.6",\n        "effectiveDate": "2025-01-15",\n        "pdf": "https://www.amazontrust.com/one.pdf"\n      }\n    ]\n  }\n}\n',
+                git(repository, "show", f"{commit}:{mirror.ARCHIVE_DEST}").stdout,
+            )
+
+    def test_archive_destination_symlink_is_rejected(self) -> None:
+        body = b"published\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            outside = root / "outside-archive.json"
+            outside.write_bytes(b"old\n")
+            (repository / mirror.ARCHIVE_DEST).symlink_to(outside)
+            source = Source(
+                "one",
+                "https://example.test/one.md",
+                "cp-cps/one.md",
+                hashlib.sha256(body).hexdigest(),
+            )
+            with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                with self.assertRaisesRegex(ValueError, "traverses a symlink"):
+                    mirror.process_sources(
+                        repository,
+                        repository,
+                        [source],
+                        [],
+                        remote=str(remote),
+                        target_branch_exists=False,
+                        archive_content=b"new\n",
+                    )
+            self.assertEqual(b"old\n", outside.read_bytes())
+
+    def test_commit_archive_blob_mismatch_stops_before_push(self) -> None:
+        body = b"published\n"
+        source = Source(
+            "one",
+            "https://www.amazontrust.com/one.md",
+            "cp-cps/one.md",
+            hashlib.sha256(body).hexdigest(),
+            "2.7",
+            "2026-01-15",
+        )
+        manifest = mirror.Manifest(
+            "ats",
+            (mirror.ManifestEntry("one", "2.7", "2026-01-15", None, "/one.md", source.expected_sha256),),
+            (),
+            (source,),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
+            real_sha256_blob = mirror.sha256_blob
+
+            def wrong_archive_sha256(worktree: Path, ref: str, dest: str) -> str:
+                if dest == mirror.ARCHIVE_DEST:
+                    return "0" * 64
+                return real_sha256_blob(worktree, ref, dest)
+
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()) as stderr,
+                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
+                mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)),
+                mock.patch("mirror.sha256_blob", side_effect=wrong_archive_sha256),
+            ):
+                self.assertEqual(1, mirror.main())
+            self.assertIn(
+                "one: committed archive.json sha256 " + "0" * 64,
+                stderr.getvalue(),
+            )
+            self.assertIn("nothing pushed", stderr.getvalue())
+            self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote)).stdout)
+            self.assertEqual("", git(repository, "ls-remote", "--tags", str(remote)).stdout)
+            self.assertFalse((repository / source.dest).exists())
+
+    def test_remote_archive_blob_mismatch_creates_no_tag(self) -> None:
+        body = b"published\n"
+        source = Source(
+            "one",
+            "https://www.amazontrust.com/one.md",
+            "cp-cps/one.md",
+            hashlib.sha256(body).hexdigest(),
+            "2.7",
+            "2026-01-15",
+        )
+        manifest = mirror.Manifest(
+            "ats",
+            (mirror.ManifestEntry("one", "2.7", "2026-01-15", None, "/one.md", source.expected_sha256),),
+            (),
+            (source,),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
+            real_sha256_blob = mirror.sha256_blob
+
+            def wrong_remote_archive_sha256(worktree: Path, ref: str, dest: str) -> str:
+                # The local check reads HEAD; the remote check reads the fetched SHA.
+                if dest == mirror.ARCHIVE_DEST and ref != "HEAD":
+                    return "0" * 64
+                return real_sha256_blob(worktree, ref, dest)
+
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()) as stderr,
+                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
+                mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)),
+                mock.patch("mirror.sha256_blob", side_effect=wrong_remote_archive_sha256),
+            ):
+                self.assertEqual(1, mirror.main())
+            self.assertIn(
+                "archive.json remote blob sha256 " + "0" * 64,
+                stderr.getvalue(),
+            )
+            self.assertIn("no tags created", stderr.getvalue())
+            self.assertNotEqual("", git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout)
+            self.assertEqual("", git(repository, "ls-remote", "--tags", str(remote)).stdout)
+
+    def test_archive_only_change_does_not_create_a_commit(self) -> None:
+        body = b"published\n"
+        old_archive = b'{"schemaVersion": 1, "artifacts": {"cpCps": []}}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            source = Source(
+                "one",
+                "https://example.test/one.md",
+                "cp-cps/one.md",
+                hashlib.sha256(body).hexdigest(),
+            )
+            add_bot_source_commit(repository, {"id": "one", "url": source.url, "dest": source.dest}, body)
+            (repository / mirror.ARCHIVE_DEST).write_bytes(old_archive)
+            git(repository, "add", mirror.ARCHIVE_DEST)
+            git(repository, "commit", "--amend", "--no-edit")
+            before = git(repository, "rev-parse", "HEAD").stdout
+            rows: list[SummaryRow] = []
+            with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                changed, retags, failed = mirror.process_sources(
+                    repository,
+                    repository,
+                    [source],
+                    rows,
+                    remote=str(remote),
+                    target_branch_exists=False,
+                    archive_content=b"new archive\n",
+                )
+            self.assertFalse(failed)
+            self.assertEqual([], changed)
+            self.assertEqual([], retags)
+            self.assertEqual("SKIPPED", rows[0].outcome)
+            self.assertEqual(before, git(repository, "rev-parse", "HEAD").stdout)
+            self.assertEqual(old_archive, git(repository, "show", f"HEAD:{mirror.ARCHIVE_DEST}").stdout.encode())
 
 
 class HashDecisionTests(unittest.TestCase):

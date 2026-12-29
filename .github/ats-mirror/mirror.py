@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +24,7 @@ from typing import Iterable, Iterator, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MANIFEST_PATH = "/assets/repository/mirror-manifest.json"
+ARCHIVE_DEST = "archive.json"
 USER_AGENT = "ats-mirror/0.2"
 CONNECT_TIMEOUT_SECONDS = 15
 TOTAL_TIMEOUT_SECONDS = 60
@@ -49,6 +51,8 @@ class Source:
     url: str
     dest: str
     expected_sha256: str | None = None
+    version: str | None = None
+    effective_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -263,10 +267,46 @@ def parse_manifest(
                 join_website_path(base_url, entry.md_path),
                 destination_for("cpCps", entry),
                 entry.md_sha256,
+                entry.version,
+                entry.effective_date,
             )
         )
     validate_source_objects(sources)
     return Manifest(entity, live_entries, archive_entries, tuple(sources))
+
+
+def archive_version_key(version: str, entry_id: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except ValueError as error:
+        raise ValueError(
+            f"archive entry {entry_id} has non-numeric version {version}"
+        ) from error
+
+
+def render_archive(manifest: Manifest, base_url: str) -> bytes:
+    allowed_origin = url_origin(base_url)
+    rows: list[dict[str, str]] = []
+    for entry in manifest.archive_entries:
+        row = {
+            "id": entry.id,
+            "version": entry.version,
+            "effectiveDate": entry.effective_date,
+        }
+        # join_website_path already rejects a changed origin; the checks below
+        # are defense in depth for the published archive URLs.
+        if entry.pdf is not None:
+            row["pdf"] = join_website_path(base_url, entry.pdf)
+            if url_origin(row["pdf"]) != allowed_origin:
+                raise ValueError(f"archive entry {entry.id} pdf is outside the base URL origin")
+        if entry.md_path is not None:
+            row["md"] = join_website_path(base_url, entry.md_path)
+            if url_origin(row["md"]) != allowed_origin:
+                raise ValueError(f"archive entry {entry.id} md is outside the base URL origin")
+        rows.append(row)
+    rows.sort(key=lambda row: (row["id"], archive_version_key(row["version"], row["id"])))
+    payload = {"schemaVersion": 1, "artifacts": {"cpCps": rows}}
+    return (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def fetch_manifest(base_url: str, entity: str | None = None) -> Manifest:
@@ -588,6 +628,7 @@ def push_and_verify(
     target_branch: str,
     head_sha: str,
     changed: list[tuple[Source, str, str]],
+    archive_hash: str | None = None,
 ) -> None:
     run_git(worktree, ["push", remote, f"{head_sha}:refs/heads/{target_branch}"])
     run_git(worktree, ["fetch", "--no-tags", remote, f"refs/heads/{target_branch}"])
@@ -601,6 +642,13 @@ def push_and_verify(
                 f"{source.id}: remote blob sha256 {remote_hash} != {fetched_hash}; "
                 "no tags created"
             )
+    if archive_hash is not None:
+        remote_archive_hash = sha256_blob(worktree, remote_sha, ARCHIVE_DEST)
+        if remote_archive_hash != archive_hash:
+            die(
+                f"archive.json remote blob sha256 {remote_archive_hash} != {archive_hash}; "
+                "no tags created"
+            )
     log(f"VERIFIED {remote}/{target_branch} at {remote_sha}")
 
 
@@ -612,6 +660,7 @@ def process_sources(
     *,
     remote: str,
     target_branch_exists: bool = True,
+    archive_content: bytes | None = None,
     allowed_origin: tuple[str, str, int] | None = None,
 ) -> tuple[list[tuple[Source, str, str]], list[RetagCandidate], bool]:
     changed: list[tuple[Source, str, str]] = []
@@ -737,8 +786,22 @@ def process_sources(
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(body)
-        run_git(worktree, ["add", "--", source.dest])
+        paths_to_stage = [source.dest]
+        if archive_content is not None:
+            validate_worktree_destination(worktree, ARCHIVE_DEST)
+            (worktree / ARCHIVE_DEST).write_bytes(archive_content)
+            paths_to_stage.append(ARCHIVE_DEST)
+        run_git(worktree, ["add", "--", *paths_to_stage])
         # TODO(prod): Create verified bot commits through the GitHub API instead of local unsigned commits.
+        commit_message = f"mirror: update {source.id} (sha256 {fetched_hash[:12]})"
+        if source.version is not None and source.effective_date is not None:
+            metadata_lines = (
+                f"Version: {sanitize_text(source.version)}",
+                f"Effective date: {sanitize_text(source.effective_date)}",
+            )
+            commit_message += "\n\n" + "\n".join(
+                textwrap.fill(line, width=72) for line in metadata_lines
+            )
         run_git(
             worktree,
             [
@@ -751,7 +814,7 @@ def process_sources(
                 "commit",
                 "--no-verify",
                 "-m",
-                f"mirror: update {source.id} (sha256 {fetched_hash[:12]})",
+                commit_message,
             ],
         )
         committed_hash = sha256_blob(worktree, "HEAD", source.dest)
@@ -760,6 +823,14 @@ def process_sources(
                 f"{source.id}: committed blob sha256 {committed_hash} != fetched "
                 f"{fetched_hash}; nothing pushed"
             )
+        if archive_content is not None:
+            committed_archive_hash = sha256_blob(worktree, "HEAD", ARCHIVE_DEST)
+            expected_archive_hash = sha256_bytes(archive_content)
+            if committed_archive_hash != expected_archive_hash:
+                die(
+                    f"{source.id}: committed archive.json sha256 {committed_archive_hash} != "
+                    f"{expected_archive_hash}; nothing pushed"
+                )
         commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
         validate_ref(repo, f"refs/tags/{tag_name(source.id, commit)}")
         log(f"COMMIT {source.id}: {source.dest} at {commit} (sha256 {fetched_hash})")
@@ -786,6 +857,7 @@ def run() -> int:
     target_branch = os.environ.get("TARGET_BRANCH", "mirror-dev")
     repository = repo_root()
     rows: list[SummaryRow] = []
+    archive_content: bytes | None = None
     allowed_origin: tuple[str, str, int] | None = None
 
     try:
@@ -800,6 +872,7 @@ def run() -> int:
         allowed_origin = url_origin(base_url)
         manifest = fetch_manifest(base_url, entity)
         sources = list(manifest.live_sources)
+        archive_content = render_archive(manifest, base_url)
         if not manifest.live_entries:
             log(f"NO CHANGE: no live entries found for entity {manifest.entity}")
         for source in sources:
@@ -824,6 +897,8 @@ def run() -> int:
             run_git(repository, ["worktree", "add", "--detach", str(worktree), base])
             for source in sources:
                 validate_worktree_destination(worktree, source.dest)
+            if archive_content is not None:
+                validate_worktree_destination(worktree, ARCHIVE_DEST)
             changed, retags, failed = process_sources(
                 repository,
                 worktree,
@@ -831,11 +906,19 @@ def run() -> int:
                 rows,
                 remote=remote,
                 target_branch_exists=target_branch_exists,
+                archive_content=archive_content,
                 allowed_origin=allowed_origin,
             )
             if changed:
                 head_sha = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
-                push_and_verify(worktree, remote, target_branch, head_sha, changed)
+                push_and_verify(
+                    worktree,
+                    remote,
+                    target_branch,
+                    head_sha,
+                    changed,
+                    sha256_bytes(archive_content) if archive_content is not None else None,
+                )
                 for source, _fetched_hash, commit in changed:
                     tag = tag_name(source.id, commit)
                     run_git(worktree, ["push", remote, f"{commit}:refs/tags/{tag}"])

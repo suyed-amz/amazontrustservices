@@ -43,18 +43,18 @@ For each live entry:
 2. **Hash** the fetched body with SHA-256 and compare it with the manifest.
 3. **Skip if unchanged.** Compare the fetched hash with the target branch's
    Git blob using `git cat-file blob <rev>:<path>`, never with a worktree file.
-4. **Commit** each changed file separately with
-   `mirror: update <id> (sha256 <first 12 hex>)`.
-5. **Verify the committed blob** with `git cat-file`; a mismatch stops the run
-   before any push.
+4. **Stage the commit.** Stage each changed Markdown file with `archive.json`.
+5. **Verify the staged commit locally.** Commit each changed file separately
+   with `mirror: update <id> (sha256 <first 12 hex>)`, then verify every
+   changed Markdown blob and the staged `archive.json` blob with `git cat-file`.
 
 After all entries, if anything was committed:
 
 6. **Push** fast-forward only to a target branch matching `mirror-*`. The branch
    is created from the checked-out base when it does not exist remotely.
 7. **Verify the remote.** Fetch the branch, require its SHA to equal the pushed
-   commit SHA, and re-check every changed Markdown blob at that SHA against the
-   fetched bytes.
+   commit SHA, and re-check every changed Markdown blob and `archive.json`
+   blob at that SHA against the fetched or rendered bytes.
 8. **Tag** each changed entry with `dev/<id>/<first 12 of commit sha>`, pushing
    tags only after remote verification succeeds.
 
@@ -66,6 +66,15 @@ during cleanup.
 
 The current destination allowlist contains only `cp-cps/`. The eventual target
 branch is `main`; development runs remain restricted to `mirror-*` branches.
+
+## Archive index
+
+The workflow generates repo-root `archive.json` from the selected entity's
+`cpCps.archive` rows in the same commit as any changed Markdown. Archive rows
+contain only `id`, `version`, `effectiveDate`, and full `pdf` and/or `md` URLs.
+Rows are sorted by id and dot-separated integer version, and the JSON uses
+stable key order, two-space indentation, and a trailing newline. An archive
+change with no Markdown change is not committed yet.
 
 ## Run summary
 
@@ -125,4 +134,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/ats-mirror -v
 
 ## TODO
 
+- Commit archive-only changes.
 - Later phase: use a GitHub App installation token so a `require PR` ruleset can name the App as its only bypass actor.
