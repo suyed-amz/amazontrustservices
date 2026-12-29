@@ -22,9 +22,8 @@ from typing import Iterable, Iterator, Sequence
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-# TODO(prod): Replace sources.json with an HTTPS manifest adapter that maps entries to id, url, and dest.
-DEFAULT_SOURCES = SCRIPT_DIR / "sources.json"
-USER_AGENT = "ats-mirror/0.1"
+MANIFEST_PATH = "/assets/repository/mirror-manifest.json"
+USER_AGENT = "ats-mirror/0.2"
 CONNECT_TIMEOUT_SECONDS = 15
 TOTAL_TIMEOUT_SECONDS = 60
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -34,6 +33,12 @@ ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # TODO(prod): Allow main for production, remove the mirror-* restriction, and forbid the workflow-hosting branch during development.
 TARGET_BRANCH_PATTERN = re.compile(r"^mirror-[A-Za-z0-9._/-]+$")
 ALLOWED_DESTINATION_TOP_LEVELS = frozenset({"cp-cps"})
+ENTITY_BY_HOST = {
+    "www.amazontrust.com": "ats",
+    "amazontrustservices.eu": "aescts",
+    # TODO(prod): Remove the development stack host before production.
+    "crht03wc4l.execute-api.us-east-1.amazonaws.com": "aescts",
+}
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,29 @@ class Source:
     id: str
     url: str
     dest: str
+    expected_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class ManifestEntry:
+    """One entry from an artifact type's live or archive list."""
+
+    id: str
+    version: str
+    effective_date: str
+    pdf: str | None
+    md_path: str | None
+    md_sha256: str | None
+
+
+@dataclass(frozen=True)
+class Manifest:
+    """The selected entity data from the website manifest."""
+
+    entity: str
+    live_entries: tuple[ManifestEntry, ...]
+    archive_entries: tuple[ManifestEntry, ...]
+    live_sources: tuple[Source, ...]
 
 
 @dataclass
@@ -79,7 +107,11 @@ class RetagCandidate:
 
 
 class HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow redirects only when the next URL remains HTTPS."""
+    """Follow redirects only when the next URL remains on the allowed origin."""
+
+    def __init__(self, allowed_origin: tuple[str, str, int] | None = None) -> None:
+        super().__init__()
+        self.allowed_origin = allowed_origin
 
     def redirect_request(
         self,
@@ -98,12 +130,22 @@ class HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise ValueError("redirect target is not HTTPS")
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("redirect target contains credentials")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        try:
+            new_origin = url_origin(newurl)
+        except ValueError as error:
+            raise ValueError("redirect target is invalid") from error
+        if new_origin != (self.allowed_origin or url_origin(req.full_url)):
+            raise ValueError("redirect target is outside the base URL origin")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected.add_header("User-Agent", USER_AGENT)
+        return redirected
 
 
 def validate_https_url(url: str) -> None:
     try:
         parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port  # raises ValueError on invalid port
     except ValueError as error:
         raise ValueError(f"source URL is invalid: {url}") from error
     if parsed.scheme != "https":
@@ -114,12 +156,153 @@ def validate_https_url(url: str) -> None:
         raise ValueError(f"source URL contains credentials: {url}")
 
 
+def url_origin(url: str) -> tuple[str, str, int]:
+    validate_https_url(url)
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme.lower(), parsed.hostname.lower(), parsed.port or 443
+
+
+def entity_for_base_url(base_url: str) -> str:
+    host = url_origin(base_url)[1]
+    try:
+        return ENTITY_BY_HOST[host]
+    except KeyError as error:
+        raise ValueError(f"base URL host is not configured: {host}") from error
+
+
+def join_website_path(base_url: str, website_path: str) -> str:
+    parsed_base = urllib.parse.urlsplit(base_url)
+    joined_path = parsed_base.path.rstrip("/") + "/" + website_path.lstrip("/")
+    joined = urllib.parse.urlunsplit(
+        (parsed_base.scheme, parsed_base.netloc, joined_path, "", "")
+    )
+    if url_origin(joined) != url_origin(base_url):
+        raise ValueError(f"joined URL is outside the base URL origin: {website_path}")
+    return joined
+
+
+def destination_for(artifact_type: str, entry: ManifestEntry) -> str:
+    # Keep the manifest-to-repository mapping isolated for future artifact types.
+    if artifact_type != "cpCps":
+        raise ValueError(f"unsupported artifact type: {artifact_type}")
+    return f"cp-cps/{entry.id}.md"
+
+
+def parse_manifest_entry(raw_entry: object, context: str) -> ManifestEntry:
+    if not isinstance(raw_entry, dict):
+        raise ValueError(f"{context} entry must be an object")
+    required = {key: raw_entry.get(key) for key in ("id", "version", "effectiveDate")}
+    if not all(isinstance(value, str) for value in required.values()):
+        raise ValueError(f"{context} entry must have string id, version, and effectiveDate")
+    pdf = raw_entry.get("pdf")
+    if pdf is not None and not isinstance(pdf, str):
+        raise ValueError(f"{context} entry pdf must be a string")
+    md = raw_entry.get("md")
+    md_path: str | None = None
+    md_sha256: str | None = None
+    if md is not None:
+        if not isinstance(md, dict) or not isinstance(md.get("path"), str) or not isinstance(md.get("sha256"), str):
+            raise ValueError(f"{context} entry md must have string path and sha256")
+        md_path = md["path"]
+        md_sha256 = md["sha256"]
+    return ManifestEntry(
+        required["id"],
+        required["version"],
+        required["effectiveDate"],
+        pdf,
+        md_path,
+        md_sha256,
+    )
+
+
+def parse_manifest(
+    raw_manifest: object, base_url: str, entity: str | None = None
+) -> Manifest:
+    """Select the derived entity and allowlisted artifact type from the manifest."""
+
+    if not isinstance(raw_manifest, dict) or raw_manifest.get("schemaVersion") != 1:
+        raise ValueError("manifest schemaVersion must be 1")
+    entities = raw_manifest.get("entities")
+    if not isinstance(entities, dict):
+        raise ValueError("manifest entities must be an object")
+    entity = entity if entity is not None else entity_for_base_url(base_url)
+    if entity not in entities:
+        raise ValueError(f"manifest entity {entity} is missing")
+    entity_data = entities[entity]
+    if not isinstance(entity_data, dict):
+        raise ValueError(f"manifest entity {entity} must be an object")
+    if "artifacts" not in entity_data:
+        raise ValueError(f"manifest entity {entity} artifacts is missing")
+    artifacts = entity_data["artifacts"]
+    if not isinstance(artifacts, dict):
+        raise ValueError(f"manifest entity {entity} artifacts must be an object")
+    if "cpCps" not in artifacts:
+        raise ValueError(f"manifest entity {entity} cpCps is missing")
+    cp_cps = artifacts["cpCps"]
+    if not isinstance(cp_cps, dict):
+        raise ValueError(f"manifest entity {entity} cpCps must be an object")
+    live_raw = cp_cps.get("live", [])
+    archive_raw = cp_cps.get("archive", [])
+    if not isinstance(live_raw, list) or not isinstance(archive_raw, list):
+        raise ValueError("manifest cpCps live and archive must be arrays")
+    live_entries = tuple(
+        parse_manifest_entry(entry, f"{entity}.cpCps.live[{index}]")
+        for index, entry in enumerate(live_raw)
+    )
+    archive_entries = tuple(
+        parse_manifest_entry(entry, f"{entity}.cpCps.archive[{index}]")
+        for index, entry in enumerate(archive_raw)
+    )
+    sources: list[Source] = []
+    for entry in live_entries:
+        if entry.md_path is None or entry.md_sha256 is None:
+            raise ValueError(f"{entity}.cpCps.live entry {entry.id} must have md")
+        sources.append(
+            Source(
+                entry.id,
+                join_website_path(base_url, entry.md_path),
+                destination_for("cpCps", entry),
+                entry.md_sha256,
+            )
+        )
+    validate_source_objects(sources)
+    return Manifest(entity, live_entries, archive_entries, tuple(sources))
+
+
+def fetch_manifest(base_url: str, entity: str | None = None) -> Manifest:
+    manifest_url = join_website_path(base_url, MANIFEST_PATH)
+    result = fetch_source(
+        Source("manifest", manifest_url, "manifest"),
+        allowed_origin=url_origin(base_url),
+    )
+    if result.body is None:
+        raise ValueError(f"manifest GET {manifest_url} returned {result.status}")
+    try:
+        raw_manifest = json.loads(result.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"manifest is not valid UTF-8 JSON: {error}") from error
+    return parse_manifest(raw_manifest, base_url, entity)
+
+
+def sanitize_text(value: str) -> str:
+    return "".join(char if char.isprintable() else " " for char in value)
+
+
 def log(message: str) -> None:
-    print(message, file=sys.stderr)
+    print(sanitize_text(message), file=sys.stderr)
 
 
 def die(message: str) -> None:
     raise RuntimeError(message)
+
+
+def error_message(error: BaseException) -> str:
+    message = str(error)
+    if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+        stderr = error.stderr.decode(errors="replace").strip() if isinstance(error.stderr, bytes) else str(error.stderr).strip()
+        if stderr:
+            return f"{message}: {stderr}"
+    return message or type(error).__name__
 
 
 def tag_name(source_id: str, commit: str) -> str:
@@ -153,22 +336,10 @@ def validate_ref(repo: Path, ref: str, *, branch: bool = False) -> None:
         die(f"invalid ref: {ref}")
 
 
-def validate_sources(raw_sources: object) -> list[Source]:
-    """Validate and normalize the manifest before any Git operation."""
-
-    if not isinstance(raw_sources, list) or not raw_sources:
-        raise ValueError("sources must be a non-empty array")
-
-    sources: list[Source] = []
+def validate_source_objects(sources: list[Source]) -> None:
     ids: set[str] = set()
     destinations: set[str] = set()
-    for index, raw_source in enumerate(raw_sources):
-        if not isinstance(raw_source, dict):
-            raise ValueError(f"source {index} must be an object")
-        values = {key: raw_source.get(key) for key in ("id", "url", "dest")}
-        if not all(isinstance(value, str) for value in values.values()):
-            raise ValueError(f"source {index} must have string id, url, and dest")
-        source = Source(values["id"], values["url"], values["dest"])
+    for source in sources:
         if ID_PATTERN.fullmatch(source.id) is None:
             raise ValueError(f"invalid source id: {source.id}")
         validate_https_url(source.url)
@@ -179,8 +350,6 @@ def validate_sources(raw_sources: object) -> list[Source]:
             raise ValueError(f"duplicate source destination: {source.dest}")
         ids.add(source.id)
         destinations.add(source.dest)
-        sources.append(source)
-    return sources
 
 
 def validate_destination(dest: str) -> None:
@@ -203,14 +372,6 @@ def validate_worktree_destination(worktree: Path, dest: str) -> None:
         current /= segment
         if current.is_symlink():
             raise ValueError(f"source destination traverses a symlink: {dest}")
-
-
-def load_sources(path: Path) -> list[Source]:
-    try:
-        raw_sources = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"sources file failed validation: {path}: {error}") from error
-    return validate_sources(raw_sources)
 
 
 def sha256_bytes(body: bytes) -> str:
@@ -248,13 +409,20 @@ def total_timeout(seconds: int) -> Iterator[None]:
         signal.signal(signal.SIGALRM, previous_handler)
 
 
-def fetch_source(source: Source) -> FetchResult:
+def fetch_source(source: Source, *, allowed_origin: tuple[str, str, int] | None = None) -> FetchResult:
+    try:
+        source_origin = url_origin(source.url)
+        if allowed_origin is not None and source_origin != allowed_origin:
+            raise ValueError("source URL is outside the base URL origin")
+    except Exception as error:
+        log(f"request error for {source.id}: {error}")
+        return FetchResult("request-error", None)
     request = urllib.request.Request(
         source.url,
         headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
         method="GET",
     )
-    opener = urllib.request.build_opener(HttpsRedirectHandler())
+    opener = urllib.request.build_opener(HttpsRedirectHandler(allowed_origin or url_origin(source.url)))
     try:
         with total_timeout(TOTAL_TIMEOUT_SECONDS):
             with opener.open(request, timeout=CONNECT_TIMEOUT_SECONDS) as response:
@@ -314,10 +482,6 @@ def escape_table_cell(value: str) -> str:
     return printable.replace("\\", r"\\").replace("|", r"\|")
 
 
-def escape_summary_line(value: str) -> str:
-    return escape_table_cell(value)
-
-
 def run_headline(rows: Iterable[SummaryRow], *, aborted: bool = False) -> str:
     rows = list(rows)
     new_count = sum(row.outcome == "NEW" for row in rows)
@@ -352,7 +516,7 @@ def render_summary(
         run_headline(rows, aborted=aborted_error is not None),
     ]
     if aborted_error is not None:
-        lines.extend(["", f"Run aborted: {escape_summary_line(aborted_error)}"])
+        lines.extend(["", f"Run aborted: {escape_table_cell(aborted_error)}"])
     lines.extend(
         [
             "",
@@ -387,7 +551,7 @@ def write_summary(
     summary = render_summary(rows, remote, target_branch, aborted_error=aborted_error)
     print(headline)
     if aborted_error is not None:
-        print(f"Run aborted: {escape_summary_line(aborted_error)}")
+        print(f"Run aborted: {escape_table_cell(aborted_error)}")
     print(summary, file=sys.stderr, end="")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -448,6 +612,7 @@ def process_sources(
     *,
     remote: str,
     target_branch_exists: bool = True,
+    allowed_origin: tuple[str, str, int] | None = None,
 ) -> tuple[list[tuple[Source, str, str]], list[RetagCandidate], bool]:
     changed: list[tuple[Source, str, str]] = []
     retags: list[RetagCandidate] = []
@@ -455,7 +620,7 @@ def process_sources(
     # TODO(prod): Decide whether one failed entry should block or partially publish a multi-entry manifest.
     failed = False
     for source in sources:
-        result = fetch_source(source)
+        result = fetch_source(source, allowed_origin=allowed_origin)
         if result.body is None:
             log(f"FAIL {source.id}: GET {source.url} returned {result.status}")
             rows.append(SummaryRow("FAILED", source.id, source.url, result.status, "-", "-", "failed", "-", "-"))
@@ -464,6 +629,26 @@ def process_sources(
 
         body = result.body
         fetched_hash = sha256_bytes(body)
+        if source.expected_sha256 is not None and fetched_hash != source.expected_sha256:
+            log(
+                f"FAIL {source.id}: fetched sha256 {fetched_hash} != "
+                f"manifest sha256 {source.expected_sha256}"
+            )
+            rows.append(
+                SummaryRow(
+                    "FAILED",
+                    source.id,
+                    source.url,
+                    "sha256-mismatch",
+                    str(len(body)),
+                    fetched_hash,
+                    "failed",
+                    "-",
+                    "-",
+                )
+            )
+            failed = True
+            continue
         destination = worktree / source.dest
         validate_worktree_destination(worktree, source.dest)
         bytes_count = str(len(body))
@@ -599,28 +784,34 @@ def run() -> int:
     require_git()
     remote = os.environ.get("REMOTE", "origin")
     target_branch = os.environ.get("TARGET_BRANCH", "mirror-dev")
-    sources_path = Path(os.environ.get("SOURCES", str(DEFAULT_SOURCES)))
     repository = repo_root()
-
-    if TARGET_BRANCH_PATTERN.fullmatch(target_branch) is None:
-        die("target branch must match mirror-*")
-    validate_ref(repository, target_branch, branch=True)
-    run_git(repository, ["remote", "get-url", remote])
-    if not sources_path.is_file():
-        die(f"sources file not found: {sources_path}")
-    sources = load_sources(sources_path)
-    for source in sources:
-        validate_ref(repository, f"refs/tags/{tag_name(source.id, '0' * 40)}")
     rows: list[SummaryRow] = []
+    allowed_origin: tuple[str, str, int] | None = None
+
     try:
+        if TARGET_BRANCH_PATTERN.fullmatch(target_branch) is None:
+            die("target branch must match mirror-*")
+        validate_ref(repository, target_branch, branch=True)
+        run_git(repository, ["remote", "get-url", remote])
+        base_url = os.environ.get("BASE_URL")
+        if not base_url:
+            die("BASE_URL is required")
+        entity = entity_for_base_url(base_url)
+        allowed_origin = url_origin(base_url)
+        manifest = fetch_manifest(base_url, entity)
+        sources = list(manifest.live_sources)
+        if not manifest.live_entries:
+            log(f"NO CHANGE: no live entries found for entity {manifest.entity}")
+        for source in sources:
+            validate_ref(repository, f"refs/tags/{tag_name(source.id, '0' * 40)}")
         base, target_branch_exists = remote_base(repository, remote, target_branch)
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
-        aborted_error = str(error)
+        aborted_error = error_message(error)
         log(f"ERROR: {aborted_error}")
         write_summary(rows, remote, target_branch, aborted_error=aborted_error)
         return 1
     except BaseException as error:
-        aborted_error = str(error) or type(error).__name__
+        aborted_error = error_message(error)
         log(f"ERROR: {aborted_error}")
         write_summary(rows, remote, target_branch, aborted_error=aborted_error)
         raise
@@ -640,6 +831,7 @@ def run() -> int:
                 rows,
                 remote=remote,
                 target_branch_exists=target_branch_exists,
+                allowed_origin=allowed_origin,
             )
             if changed:
                 head_sha = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
@@ -665,7 +857,7 @@ def run() -> int:
                     candidate.row.commit = "-"
                     candidate.row.tag = "-"
                     failed = True
-                    log(f"FAIL {candidate.source.id}: could not push tag {candidate.tag}: {error}")
+                    log(f"FAIL {candidate.source.id}: could not push tag {candidate.tag}: {error_message(error)}")
                     continue
                 candidate.row.outcome = "RETAGGED"
                 candidate.row.commit = candidate.commit[:12]
@@ -680,11 +872,11 @@ def run() -> int:
             log("done")
             return 0
         except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
-            aborted_error = str(error)
+            aborted_error = error_message(error)
             log(f"ERROR: {aborted_error}")
             return 1
         except BaseException as error:
-            aborted_error = str(error) or type(error).__name__
+            aborted_error = error_message(error)
             raise
         finally:
             try:
@@ -698,8 +890,7 @@ def main() -> int:
     try:
         return run()
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
-        # TODO(prod): Include git stderr in CalledProcessError logs.
-        log(f"ERROR: {error}")
+        log(f"ERROR: {error_message(error)}")
         return 1
 
 

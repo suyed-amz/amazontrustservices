@@ -12,7 +12,7 @@ on:
   # TODO(prod): Remove this development-only push trigger before production.
   push:
     branches: [mirror-skeleton]
-  # TODO(prod): Enable the hourly cron after the manifest adapter is ready.
+  # TODO(prod): Enable the hourly cron after end-to-end validation against the website.
   # TODO(prod): Handle scheduled-workflow disablement after 60 days of inactivity and alert failures.
   # schedule:
   #   - cron: "17 * * * *"
@@ -40,6 +40,8 @@ jobs:
 
       - name: Mirror sources to target branch
         env:
+          # TODO(prod): Set this to the production site URL before public release.
+          BASE_URL: https://crht03wc4l.execute-api.us-east-1.amazonaws.com/prod/
           REMOTE: origin
           TARGET_BRANCH: ${{ inputs.target_branch || 'mirror-dev' }}
         run: exec python3 .github/ats-mirror/mirror.py

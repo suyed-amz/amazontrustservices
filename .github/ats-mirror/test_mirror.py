@@ -24,7 +24,6 @@ from mirror import (
     render_summary,
     run_headline,
     tag_name,
-    validate_sources,
     validate_worktree_destination,
     write_summary,
 )
@@ -35,6 +34,20 @@ GOOD_SOURCE = {
     "url": "https://example.test/cp-cps.md",
     "dest": "cp-cps/aescts-cp-cps.md",
 }
+
+BASE_URL = "https://www.amazontrust.com"
+GIT_ISOLATION = mock.patch.dict(
+    os.environ,
+    {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+)
+
+
+def setUpModule() -> None:
+    GIT_ISOLATION.start()
+
+
+def tearDownModule() -> None:
+    GIT_ISOLATION.stop()
 
 
 def response_headers(**values: str) -> Message:
@@ -102,47 +115,78 @@ def add_bot_source_commit(
     return git(repository, "rev-parse", "HEAD").stdout.strip()
 
 
-def write_sources(root: Path, sources: list[dict[str, str]]) -> Path:
-    sources_path = root / "sources.json"
-    sources_path.write_text(json.dumps(sources), encoding="utf-8")
-    return sources_path
+def manifest_for_sources(sources: list[dict[str, str]]) -> mirror.Manifest:
+    live_entries = tuple(
+        mirror.ManifestEntry(
+            source["id"],
+            "1",
+            "2026-01-01",
+            None,
+            f"/{source['id']}.md",
+            source.get("expected_sha256"),
+        )
+        for source in sources
+    )
+    return mirror.Manifest(
+        "ats",
+        live_entries,
+        (),
+        tuple(
+            Source(
+                source["id"],
+                source["url"],
+                source["dest"],
+                source.get("expected_sha256"),
+            )
+            for source in sources
+        ),
+    )
 
 
 class SourceValidationTests(unittest.TestCase):
-    def test_good_source_is_normalized(self) -> None:
-        sources = validate_sources([GOOD_SOURCE])
-        self.assertEqual(1, len(sources))
-        self.assertEqual("aescts-cp-cps-test", sources[0].id)
-        self.assertEqual("cp-cps/aescts-cp-cps.md", sources[0].dest)
+    def test_good_source_is_validated(self) -> None:
+        source = Source(
+            GOOD_SOURCE["id"],
+            GOOD_SOURCE["url"],
+            GOOD_SOURCE["dest"],
+        )
+        mirror.validate_source_objects([source])
 
     def test_tag_name_uses_commit_prefix(self) -> None:
         self.assertEqual("dev/source/0123456789ab", tag_name("source", "0123456789abcdef"))
 
     def test_bad_source_values_are_rejected(self) -> None:
         cases = {
-            "bad id": ({**GOOD_SOURCE, "id": "-bad"}, "invalid source id"),
-            "bad url": ({**GOOD_SOURCE, "url": "http://example.test/root.md"}, "source URL is not HTTPS"),
-            "missing host": ({**GOOD_SOURCE, "url": "https:///root.md"}, "source URL has no hostname"),
-            "user info": ({**GOOD_SOURCE, "url": "https://user:pass@example.test/root.md"}, "source URL contains credentials"),
-            "absolute destination": ({**GOOD_SOURCE, "dest": "/root.md"}, "invalid source destination"),
-            "dot destination": ({**GOOD_SOURCE, "dest": "cp-cps/./root.md"}, "invalid source destination"),
-            "parent destination": ({**GOOD_SOURCE, "dest": "cp-cps/../root.md"}, "invalid source destination"),
-            "empty destination segment": ({**GOOD_SOURCE, "dest": "cp-cps//root.md"}, "invalid source destination"),
-            "unapproved top-level": ({**GOOD_SOURCE, "dest": "web-pki/root.md"}, "top-level folder is not allowed"),
-            "git segment": ({**GOOD_SOURCE, "dest": "cp-cps/.GIT/config"}, "contains a .git segment"),
+            "bad id": (Source("-bad", GOOD_SOURCE["url"], GOOD_SOURCE["dest"]), "invalid source id"),
+            "bad url": (Source(GOOD_SOURCE["id"], "http://example.test/root.md", GOOD_SOURCE["dest"]), "source URL is not HTTPS"),
+            "missing host": (Source(GOOD_SOURCE["id"], "https:///root.md", GOOD_SOURCE["dest"]), "source URL has no hostname"),
+            "user info": (Source(GOOD_SOURCE["id"], "https://user:pass@example.test/root.md", GOOD_SOURCE["dest"]), "source URL contains credentials"),
+            "invalid port": (Source(GOOD_SOURCE["id"], "https://example.test:bad/root.md", GOOD_SOURCE["dest"]), "source URL is invalid"),
+            "absolute destination": (Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], "/root.md"), "invalid source destination"),
+            "dot destination": (Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], "cp-cps/./root.md"), "invalid source destination"),
+            "parent destination": (Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], "cp-cps/../root.md"), "invalid source destination"),
+            "empty destination segment": (Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], "cp-cps//root.md"), "invalid source destination"),
+            "unapproved top-level": (Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], "web-pki/root.md"), "top-level folder is not allowed"),
+            "git segment": (Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], "cp-cps/.GIT/config"), "contains a .git segment"),
         }
         for name, (source, message) in cases.items():
             with self.subTest(name=name):
                 with self.assertRaisesRegex(ValueError, message):
-                    validate_sources([source])
+                    mirror.validate_source_objects([source])
 
     def test_duplicate_ids_and_destinations_are_rejected(self) -> None:
-        duplicate_id = [GOOD_SOURCE, {**GOOD_SOURCE, "url": "https://example.test/other.md"}]
-        duplicate_dest = [GOOD_SOURCE, {**GOOD_SOURCE, "id": "other"}]
+        duplicate_id = [
+            Source("one", "https://example.test/one.md", "cp-cps/one.md"),
+            Source("one", "https://example.test/other.md", "cp-cps/other.md"),
+        ]
+        duplicate_dest = [
+            Source("one", "https://example.test/one.md", "cp-cps/one.md"),
+            Source("other", "https://example.test/other.md", "cp-cps/one.md"),
+        ]
         with self.assertRaisesRegex(ValueError, "duplicate source id"):
-            validate_sources(duplicate_id)
+            mirror.validate_source_objects(duplicate_id)
         with self.assertRaisesRegex(ValueError, "duplicate source destination"):
-            validate_sources(duplicate_dest)
+            mirror.validate_source_objects(duplicate_dest)
 
     def test_worktree_symlink_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +225,23 @@ class FetchSafetyTests(unittest.TestCase):
             "mirror.urllib.request.build_opener", return_value=Opener()
         ):
             return fetch_source(Source("one", "https://example.test/one.md", "cp-cps/one.md"))
+
+    def test_initial_off_origin_url_is_rejected_before_get(self) -> None:
+        opener = mock.Mock()
+        with mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch(
+            "mirror.urllib.request.build_opener", return_value=opener
+        ):
+            result = fetch_source(
+                Source("one", "https://evil.example/x", "cp-cps/one.md"),
+                allowed_origin=("https", "www.amazontrust.com", 443),
+            )
+        self.assertEqual("request-error", result.status)
+        self.assertIsNone(result.body)
+        opener.open.assert_not_called()
+        self.assertIn(
+            "request error for one: source URL is outside the base URL origin",
+            stderr.getvalue(),
+        )
 
     def test_incomplete_content_length_is_rejected(self) -> None:
         result = self.fetch_with_headers(response_headers(**{"Content-Length": "10"}), b"abcd")
@@ -266,6 +327,7 @@ class FetchSafetyTests(unittest.TestCase):
             result = fetch_source(Source("one", "https://example.test/one.md", "cp-cps/one.md"))
         self.assertEqual("200", result.status)
         self.assertEqual(b"body", result.body)
+        self.assertEqual(mirror.USER_AGENT, opener.request.get_header("User-agent"))
         self.assertEqual("identity", opener.request.headers["Accept-encoding"])
 
     def test_response_body_failure_is_returned_as_one_entry_failure(self) -> None:
@@ -325,6 +387,222 @@ class FetchSafetyTests(unittest.TestCase):
         with mock.patch("sys.stderr", new=io.StringIO()), mock.patch("mirror.urllib.request.build_opener", return_value=Opener(oversized)):
             result = fetch_source(Source("large", "https://example.test/large.md", "cp-cps/large.md"))
         self.assertEqual("response-too-large", result.status)
+
+
+class ManifestAdapterTests(unittest.TestCase):
+    def manifest(self) -> dict[str, object]:
+        return {
+            "schemaVersion": 1,
+            "entities": {
+                "ats": {
+                    "artifacts": {
+                        "unknown": {"live": [{"id": "ignored", "version": "1", "effectiveDate": "2026-01-01"}]},
+                        "cpCps": {
+                            "live": [
+                                {
+                                    "id": "ats-one",
+                                    "version": "2.7",
+                                    "effectiveDate": "2026-01-15",
+                                    "md": {"path": "/assets/ats-one.md", "sha256": "a" * 64},
+                                },
+                                {
+                                    "id": "ats-two",
+                                    "version": "1.1",
+                                    "effectiveDate": "2025-01-15",
+                                    "pdf": "/assets/ats-two.pdf",
+                                    "md": {"path": "/assets/ats-two.md", "sha256": "b" * 64},
+                                },
+                            ],
+                            "archive": [],
+                        },
+                    }
+                },
+                "aescts": {
+                    "artifacts": {
+                        "cpCps": {
+                            "live": [{"id": "eu-only", "version": "1", "effectiveDate": "2026-01-01", "md": {"path": "/eu.md", "sha256": "c" * 64}}],
+                            "archive": [],
+                        }
+                    }
+                },
+            },
+        }
+
+    def test_host_mapping_and_unknown_host(self) -> None:
+        self.assertEqual("ats", mirror.entity_for_base_url("https://www.amazontrust.com"))
+        self.assertEqual("aescts", mirror.entity_for_base_url("https://amazontrustservices.eu"))
+        self.assertEqual("aescts", mirror.entity_for_base_url("https://crht03wc4l.execute-api.us-east-1.amazonaws.com/prod/"))
+        with self.assertRaisesRegex(ValueError, "not configured"):
+            mirror.entity_for_base_url("https://unknown.example")
+
+    def test_base_url_path_prefix_is_used_for_manifest_paths(self) -> None:
+        manifest = mirror.parse_manifest(self.manifest(), "https://www.amazontrust.com/dev/")
+        self.assertEqual(
+            "https://www.amazontrust.com/dev/assets/ats-one.md",
+            manifest.live_sources[0].url,
+        )
+        self.assertEqual("cp-cps/ats-one.md", manifest.live_sources[0].dest)
+
+    def test_manifest_fetch_uses_base_path_and_origin(self) -> None:
+        body = json.dumps(self.manifest()).encode("utf-8")
+        with mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)) as fetch:
+            manifest = mirror.fetch_manifest("https://www.amazontrust.com/dev/")
+        requested_source = fetch.call_args.args[0]
+        self.assertEqual(
+            "https://www.amazontrust.com/dev/assets/repository/mirror-manifest.json",
+            requested_source.url,
+        )
+        self.assertEqual(("https", "www.amazontrust.com", 443), fetch.call_args.kwargs["allowed_origin"])
+        self.assertEqual(["ats-one", "ats-two"], [entry.id for entry in manifest.live_entries])
+        self.assertEqual([], list(manifest.archive_entries))
+
+    def test_manifest_selects_live_cp_cps_for_derived_entity_only(self) -> None:
+        manifest = mirror.parse_manifest(self.manifest(), "https://www.amazontrust.com")
+        self.assertEqual(["ats-one", "ats-two"], [entry.id for entry in manifest.live_entries])
+        self.assertEqual(["ats-one", "ats-two"], [source.id for source in manifest.live_sources])
+        self.assertEqual([], list(manifest.archive_entries))
+
+        aescts_manifest = mirror.parse_manifest(self.manifest(), "https://amazontrustservices.eu/prod/")
+        self.assertEqual(["eu-only"], [entry.id for entry in aescts_manifest.live_entries])
+        self.assertEqual(
+            "https://amazontrustservices.eu/prod/eu.md",
+            aescts_manifest.live_sources[0].url,
+        )
+
+    def test_manifest_paths_cannot_change_origin(self) -> None:
+        base_url = "https://www.amazontrust.com/prod/"
+        for path in (".evil.example/x", ":8443/x", "@host/x", "assets/x"):
+            with self.subTest(path=path):
+                raw = self.manifest()
+                raw["entities"]["ats"]["artifacts"]["cpCps"]["live"][0]["md"]["path"] = path
+                manifest = mirror.parse_manifest(raw, base_url)
+                source_url = manifest.live_sources[0].url
+                self.assertEqual(
+                    ("https", "www.amazontrust.com", 443),
+                    mirror.url_origin(source_url),
+                )
+                self.assertTrue(source_url.startswith("https://www.amazontrust.com/prod/"))
+
+    def test_manifest_requires_live_markdown_hash(self) -> None:
+        raw = self.manifest()
+        raw["entities"]["ats"]["artifacts"]["cpCps"]["live"][0].pop("md")
+        with self.assertRaisesRegex(ValueError, "must have md"):
+            mirror.parse_manifest(raw, "https://www.amazontrust.com")
+
+
+    def test_manifest_validation_errors_include_mutated_cases(self) -> None:
+        cases = (
+            ("entry object", lambda raw: raw["entities"]["ats"]["artifacts"]["cpCps"]["live"].__setitem__(0, "bad"), "live\\[0\\] entry must be an object"),
+            ("entry strings", lambda raw: raw["entities"]["ats"]["artifacts"]["cpCps"]["live"][0].pop("version"), "must have string id, version, and effectiveDate"),
+            ("pdf type", lambda raw: raw["entities"]["ats"]["artifacts"]["cpCps"]["live"][0].__setitem__("pdf", 1), "entry pdf must be a string"),
+            ("md object", lambda raw: raw["entities"]["ats"]["artifacts"]["cpCps"]["live"][0].__setitem__("md", "bad"), "entry md must have string path and sha256"),
+            ("live array", lambda raw: raw["entities"]["ats"]["artifacts"]["cpCps"].__setitem__("live", {}), "live and archive must be arrays"),
+            ("archive array", lambda raw: raw["entities"]["ats"]["artifacts"]["cpCps"].__setitem__("archive", {}), "live and archive must be arrays"),
+            ("entities object", lambda raw: raw.__setitem__("entities", []), "manifest entities must be an object"),
+            ("artifacts object", lambda raw: raw["entities"]["ats"].__setitem__("artifacts", []), "artifacts must be an object"),
+            ("cpCps object", lambda raw: raw["entities"]["ats"]["artifacts"].__setitem__("cpCps", []), "cpCps must be an object"),
+            ("missing entity", lambda raw: raw["entities"].pop("ats"), "manifest entity ats is missing"),
+            ("missing artifacts", lambda raw: raw["entities"]["ats"].pop("artifacts"), "manifest entity ats artifacts is missing"),
+            ("missing cpCps", lambda raw: raw["entities"]["ats"]["artifacts"].pop("cpCps"), "manifest entity ats cpCps is missing"),
+        )
+        for name, mutate, message in cases:
+            with self.subTest(name=name):
+                raw = self.manifest()
+                mutate(raw)
+                with self.assertRaisesRegex(ValueError, message):
+                    mirror.parse_manifest(raw, "https://www.amazontrust.com")
+
+    def test_fetch_manifest_rejects_bad_responses(self) -> None:
+        cases = (
+            (FetchResult("404", None), "manifest GET .* returned 404"),
+            (FetchResult("200", b"\\xff"), "manifest is not valid UTF-8 JSON"),
+            (FetchResult("200", b"not-json"), "manifest is not valid UTF-8 JSON"),
+        )
+        for result, message in cases:
+            with self.subTest(message=message), mock.patch(
+                "mirror.fetch_source", return_value=result
+            ):
+                with self.assertRaisesRegex(ValueError, message):
+                    mirror.fetch_manifest("https://www.amazontrust.com/prod/")
+
+    def test_destination_errors_are_contextual(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported artifact type"):
+            mirror.destination_for("unknown", mirror.ManifestEntry("one", "1", "date", None, None, None))
+
+    def test_cross_origin_redirect_is_rejected(self) -> None:
+        handler = HttpsRedirectHandler(("https", "example.test", 443))
+        request = Request("https://example.test/source.md", headers={"User-Agent": mirror.USER_AGENT})
+        with self.assertRaisesRegex(ValueError, "outside the base URL origin"):
+            handler.redirect_request(request, None, 302, "Found", {}, "https://other.test/source.md")
+
+    def test_user_agent_is_sent_on_initial_and_redirected_requests(self) -> None:
+        request = Request("https://example.test/source.md")
+        handler = HttpsRedirectHandler(("https", "example.test", 443))
+        redirected = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://example.test/redirected.md"
+        )
+        self.assertIsNotNone(redirected)
+        self.assertIsNone(request.get_header("User-agent"))
+        self.assertEqual(mirror.USER_AGENT, redirected.get_header("User-agent"))
+
+
+class RunValidationTests(unittest.TestCase):
+    def test_unknown_base_url_host_aborts_before_fetch_and_writes_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            summary_path = root / "summary.md"
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "REMOTE": "origin",
+                        "TARGET_BRANCH": "mirror-test",
+                        "BASE_URL": "https://unknown.example/",
+                        "GITHUB_STEP_SUMMARY": str(summary_path),
+                    },
+                    clear=False,
+                ),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest") as fetch_manifest,
+                mock.patch("mirror.fetch_source") as fetch_source,
+            ):
+                self.assertEqual(1, mirror.main())
+            fetch_manifest.assert_not_called()
+            fetch_source.assert_not_called()
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED**", summary)
+            self.assertIn(
+                "Run aborted: base URL host is not configured: unknown.example",
+                summary,
+            )
+
+
+class HashIntegrityTests(unittest.TestCase):
+    def test_manifest_sha256_mismatch_fails_before_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            source = Source("one", "https://example.test/one.md", "cp-cps/one.md", "0" * 64)
+            rows: list[SummaryRow] = []
+            with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", b"body")
+            ):
+                changed, retags, failed = mirror.process_sources(
+                    repository,
+                    repository,
+                    [source],
+                    rows,
+                    remote=str(remote),
+                    target_branch_exists=False,
+                )
+            self.assertTrue(failed)
+            self.assertEqual([], changed)
+            self.assertEqual([], retags)
+            self.assertEqual("sha256-mismatch", rows[0].status)
+            self.assertEqual("base\n", (repository / "README.md").read_text(encoding="utf-8"))
 
 
 class HashDecisionTests(unittest.TestCase):
@@ -644,13 +922,14 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, remote = make_repository(root)
             summary_path = root / "summary.md"
-            sources_path = root / "sources.json"
-            sources_path.write_text(json.dumps([GOOD_SOURCE]), encoding="utf-8")
+            before = git(repository, "rev-parse", "HEAD").stdout
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
-                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "SOURCES": str(sources_path), "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", b"new content\n")),
                 mock.patch("mirror.sha256_blob", return_value="0" * 64),
             ):
@@ -662,6 +941,8 @@ class GateTests(unittest.TestCase):
             tags = git(repository, "ls-remote", "--tags", str(remote), check=False)
             self.assertEqual("", branch.stdout)
             self.assertEqual("", tags.stdout)
+            self.assertEqual(before, git(repository, "rev-parse", "HEAD").stdout)
+            self.assertFalse((repository / GOOD_SOURCE["dest"]).exists())
 
     # TODO(prod): Assert the racer SHA and git stderr for non-fast-forward failures.
     def test_non_fast_forward_push_is_rejected_without_tags(self) -> None:
@@ -669,7 +950,7 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, remote = make_repository(root)
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             original_process_sources = mirror.process_sources
 
             def process_and_advance(repo, worktree, sources, rows, **kwargs):
@@ -685,12 +966,13 @@ class GateTests(unittest.TestCase):
                     {
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
-                        "SOURCES": str(sources_path),
+                        "BASE_URL": BASE_URL,
                         "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", b"new content\n")),
                 mock.patch("mirror.process_sources", side_effect=process_and_advance),
             ):
@@ -707,17 +989,17 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "main",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": "",
                 },
                 clear=False,
-            ), mock.patch("mirror.repo_root", return_value=repository):
+            ), mock.patch("mirror.repo_root", return_value=repository), mock.patch("mirror.fetch_manifest", return_value=manifest):
                 self.assertEqual(1, mirror.main())
             tags = git(repository, "ls-remote", "--tags", str(remote))
             self.assertEqual("", tags.stdout)
@@ -743,7 +1025,8 @@ class GateTests(unittest.TestCase):
                 encoding="utf-8",
             )
             hook.chmod(0o755)
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            git(remote, "config", "core.hooksPath", str(remote / "hooks"))
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
@@ -752,12 +1035,13 @@ class GateTests(unittest.TestCase):
                     {
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
-                        "SOURCES": str(sources_path),
+                        "BASE_URL": BASE_URL,
                         "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)),
             ):
                 self.assertEqual(1, mirror.main())
@@ -778,12 +1062,13 @@ class GateTests(unittest.TestCase):
                     {
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
-                        "SOURCES": str(sources_path),
+                        "BASE_URL": BASE_URL,
                         "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)),
             ):
                 self.assertEqual(0, mirror.main())
@@ -810,18 +1095,20 @@ class GateTests(unittest.TestCase):
             hook = remote / "hooks" / "pre-receive"
             hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             hook.chmod(0o755)
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            git(remote, "config", "core.hooksPath", str(remote / "hooks"))
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
-                "mirror.fetch_source", return_value=FetchResult("200", body)
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)
             ):
                 self.assertEqual(0, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
@@ -861,18 +1148,19 @@ class GateTests(unittest.TestCase):
             hook.chmod(0o755)
             git(remote, "config", "core.hooksPath", str(hooks))
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
-                "mirror.fetch_source", return_value=FetchResult("200", body)
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)
             ):
                 self.assertEqual(0, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
@@ -886,18 +1174,19 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, remote = make_repository(root)
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
-                "mirror.fetch_source", return_value=FetchResult("200", body)
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)
             ):
                 self.assertEqual(0, mirror.main())
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
@@ -933,18 +1222,19 @@ class GateTests(unittest.TestCase):
             hook.chmod(0o755)
             git(remote, "config", "core.hooksPath", str(hooks))
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
-                "mirror.fetch_source", return_value=FetchResult("200", body)
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)
             ):
                 self.assertEqual(1, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
@@ -959,12 +1249,13 @@ class GateTests(unittest.TestCase):
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
-                "mirror.fetch_source", return_value=FetchResult("200", body)
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)
             ):
                 self.assertEqual(0, mirror.main())
             second_summary = summary_path.read_text(encoding="utf-8")
@@ -1006,7 +1297,7 @@ class GateTests(unittest.TestCase):
             hook.chmod(0o755)
             git(remote, "config", "core.hooksPath", str(hooks))
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [first, second])
+            manifest = manifest_for_sources([first, second])
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
@@ -1015,12 +1306,13 @@ class GateTests(unittest.TestCase):
                     {
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
-                        "SOURCES": str(sources_path),
+                        "BASE_URL": BASE_URL,
                         "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch(
                     "mirror.fetch_source",
                     side_effect=[FetchResult("200", first_body), FetchResult("200", second_body)],
@@ -1051,18 +1343,19 @@ class GateTests(unittest.TestCase):
             git(repository, "add", GOOD_SOURCE["dest"])
             git(repository, "commit", "-m", "published")
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
-                "mirror.fetch_source", return_value=FetchResult("200", body)
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)
             ):
                 self.assertEqual(0, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
@@ -1076,18 +1369,20 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, _remote = make_repository(root)
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             error = r"tag|name\bad"
             with mock.patch("sys.stdout", new=io.StringIO()) as stdout, mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch(
                 "mirror.process_sources", side_effect=RuntimeError(error)
             ):
                 self.assertEqual(1, mirror.main())
@@ -1102,7 +1397,7 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, _remote = make_repository(root)
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
@@ -1111,12 +1406,13 @@ class GateTests(unittest.TestCase):
                     {
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
-                        "SOURCES": str(sources_path),
+                        "BASE_URL": BASE_URL,
                         "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.remote_base", side_effect=RuntimeError("remote lookup failed")),
             ):
                 self.assertEqual(1, mirror.main())
@@ -1129,7 +1425,7 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, _remote = make_repository(root)
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
@@ -1138,12 +1434,13 @@ class GateTests(unittest.TestCase):
                     {
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
-                        "SOURCES": str(sources_path),
+                        "BASE_URL": BASE_URL,
                         "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.remote_base", side_effect=KeyboardInterrupt),
             ):
                 with self.assertRaises(KeyboardInterrupt):
@@ -1157,7 +1454,7 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, _remote = make_repository(root)
             summary_path = root / "summary.md"
-            sources_path = write_sources(root, [GOOD_SOURCE])
+            manifest = manifest_for_sources([GOOD_SOURCE])
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
@@ -1166,12 +1463,13 @@ class GateTests(unittest.TestCase):
                     {
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
-                        "SOURCES": str(sources_path),
+                        "BASE_URL": BASE_URL,
                         "GITHUB_STEP_SUMMARY": str(summary_path),
                     },
                     clear=False,
                 ),
                 mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", side_effect=KeyboardInterrupt),
             ):
                 with self.assertRaises(KeyboardInterrupt):
@@ -1185,18 +1483,19 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
-            sources_path = write_sources(root, [GOOD_SOURCE, second])
+            manifest = manifest_for_sources([GOOD_SOURCE, second])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
                 {
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
-                    "SOURCES": str(sources_path),
+                    "BASE_URL": BASE_URL,
                     "GITHUB_STEP_SUMMARY": "",
                 },
                 clear=False,
             ), mock.patch("mirror.repo_root", return_value=repository), mock.patch(
-                "mirror.fetch_source",
+                "mirror.fetch_manifest", return_value=manifest
+            ), mock.patch("mirror.fetch_source",
                 side_effect=[FetchResult("200", b"new content\n"), FetchResult("404", None)],
             ):
                 self.assertEqual(1, mirror.main())
@@ -1211,6 +1510,57 @@ class GateTests(unittest.TestCase):
                 "| FAILED | missing | https://example.test/cp-cps.md | 404 | - | `-` | failed | - | - |",
                 stderr.getvalue(),
             )
+
+
+    def test_missing_entity_is_a_configuration_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", side_effect=ValueError("manifest entity ats is missing")),
+            ):
+                self.assertEqual(1, mirror.main())
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Result: FAILED**", summary)
+            self.assertIn("manifest entity ats is missing", summary)
+            self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote)).stdout)
+
+    def test_empty_live_entries_report_no_change(self) -> None:
+        manifest = mirror.Manifest("ats", (), (), ())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            summary_path = root / "summary.md"
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()) as stderr,
+                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch("mirror.repo_root", return_value=repository),
+                mock.patch("mirror.fetch_manifest", return_value=manifest),
+            ):
+                self.assertEqual(0, mirror.main())
+            self.assertIn("no live entries found for entity ats", stderr.getvalue())
+            self.assertIn("**Result: NO CHANGE**", summary_path.read_text(encoding="utf-8"))
+            self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote)).stdout)
+
+    def test_base_url_is_required(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            summary_path = root / "summary.md"
+            with (
+                mock.patch("sys.stdout", new=io.StringIO()),
+                mock.patch("sys.stderr", new=io.StringIO()),
+                mock.patch.dict(os.environ, {"BASE_URL": "", "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch("mirror.repo_root", return_value=repository),
+            ):
+                self.assertEqual(1, mirror.main())
+            self.assertIn("BASE_URL is required", summary_path.read_text(encoding="utf-8"))
 
 
 class SummaryRenderingTests(unittest.TestCase):
@@ -1301,6 +1651,16 @@ class SummaryRenderingTests(unittest.TestCase):
             "**Result: NO CHANGE** - 0 new, 1 skipped, 0 retagged, 0 failed",
             run_headline([self.rows[1]]),
         )
+
+    def test_control_characters_are_sanitized_in_logs_and_abort_output(self) -> None:
+        with mock.patch("sys.stderr", new=io.StringIO()) as stderr:
+            mirror.log("bad\n::warning")
+            self.assertEqual("bad ::warning\n", stderr.getvalue())
+        with mock.patch("sys.stdout", new=io.StringIO()) as stdout, mock.patch(
+            "sys.stderr", new=io.StringIO()
+        ):
+            write_summary([], "origin", "mirror-test", aborted_error="bad\n::warning")
+        self.assertIn("Run aborted: bad ::warning\n", stdout.getvalue())
 
     def test_write_summary_logs_headline_to_stdout(self) -> None:
         with (
