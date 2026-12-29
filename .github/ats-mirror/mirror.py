@@ -24,7 +24,7 @@ from typing import Iterable, Iterator, Sequence
 SCRIPT_DIR = Path(__file__).resolve().parent
 # TODO(prod): Replace sources.json with an HTTPS manifest adapter that maps entries to id, url, and dest.
 DEFAULT_SOURCES = SCRIPT_DIR / "sources.json"
-USER_AGENT = "cpcps-mirror/0.1"
+USER_AGENT = "ats-mirror/0.1"
 CONNECT_TIMEOUT_SECONDS = 15
 TOTAL_TIMEOUT_SECONDS = 60
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -347,7 +347,7 @@ def render_summary(
 ) -> str:
     rows = list(rows)
     lines = [
-        f"### CP/CPS mirror -> `{target_branch}` on `{remote}`",
+        f"### ATS mirror -> `{target_branch}` on `{remote}`",
         "",
         run_headline(rows, aborted=aborted_error is not None),
     ]
@@ -625,7 +625,7 @@ def run() -> int:
         write_summary(rows, remote, target_branch, aborted_error=aborted_error)
         raise
 
-    with tempfile.TemporaryDirectory(prefix="cpcps-mirror-") as temporary_directory:
+    with tempfile.TemporaryDirectory(prefix="ats-mirror-") as temporary_directory:
         tmp_dir = Path(temporary_directory)
         worktree = tmp_dir / "worktree"
         aborted_error: str | None = None

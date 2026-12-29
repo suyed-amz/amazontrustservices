@@ -1,4 +1,4 @@
-# CP/CPS mirror (skeleton)
+# ATS mirror (skeleton)
 
 Mirrors HTTPS-published files into a branch of this repository. This development
 skeleton reads `sources.json`; a later manifest adapter will replace that input.
@@ -93,7 +93,7 @@ escaped for Markdown tables. The headline is also written to stdout.
 - **Locally:**
 
   ```sh
-  PYTHONDONTWRITEBYTECODE=1 REMOTE=origin TARGET_BRANCH=mirror-dev python3 .github/cpcps-mirror/mirror.py
+  PYTHONDONTWRITEBYTECODE=1 REMOTE=origin TARGET_BRANCH=mirror-dev python3 .github/ats-mirror/mirror.py
   ```
 
   Optional `SOURCES=/path/to/sources.json` overrides the input file. The script
@@ -104,7 +104,7 @@ escaped for Markdown tables. The headline is also written to stdout.
 Run the network-free unit tests with:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/cpcps-mirror -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/ats-mirror -v
 ```
 
 ## TODO

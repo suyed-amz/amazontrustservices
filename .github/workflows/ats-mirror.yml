@@ -1,4 +1,4 @@
-name: CP/CPS mirror
+name: ATS mirror
 
 on:
   workflow_dispatch:
@@ -23,7 +23,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: cpcps-mirror
+  group: ats-mirror
   cancel-in-progress: false
 
 jobs:
@@ -36,10 +36,10 @@ jobs:
           fetch-depth: 0
 
       - name: Run mirror tests
-        run: GITHUB_STEP_SUMMARY= PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/cpcps-mirror
+        run: GITHUB_STEP_SUMMARY= PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/ats-mirror
 
       - name: Mirror sources to target branch
         env:
           REMOTE: origin
           TARGET_BRANCH: ${{ inputs.target_branch || 'mirror-dev' }}
-        run: exec python3 .github/cpcps-mirror/mirror.py
+        run: exec python3 .github/ats-mirror/mirror.py

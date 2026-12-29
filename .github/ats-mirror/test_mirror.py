@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Network-free tests for the CP/CPS mirror helpers and gates."""
+"""Network-free tests for the ATS mirror helpers and gates."""
 
 import hashlib
 import io
@@ -968,7 +968,7 @@ class GateTests(unittest.TestCase):
             ):
                 self.assertEqual(0, mirror.main())
             second_summary = summary_path.read_text(encoding="utf-8")
-            second_summary = "### CP/CPS mirror" + second_summary.rsplit("### CP/CPS mirror", 1)[1]
+            second_summary = "### ATS mirror" + second_summary.rsplit("### ATS mirror", 1)[1]
             self.assertIn("**Result: RETAGGED**", second_summary)
             self.assertIn("| RETAGGED |", second_summary)
             self.assertIn("| retagged |", second_summary)
@@ -1253,7 +1253,7 @@ class SummaryRenderingTests(unittest.TestCase):
 
     def test_summary_has_outcome_identifiers_and_escaped_cells(self) -> None:
         summary = render_summary(self.rows, "origin", "mirror-dev")
-        self.assertIn("### CP/CPS mirror -> `mirror-dev` on `origin`", summary)
+        self.assertIn("### ATS mirror -> `mirror-dev` on `origin`", summary)
         self.assertIn("**Result: FAILED** - 1 new, 1 skipped, 0 retagged, 1 failed", summary)
         self.assertIn(
             "| outcome | id | url | status | bytes | sha256 | action | commit | tag |",
