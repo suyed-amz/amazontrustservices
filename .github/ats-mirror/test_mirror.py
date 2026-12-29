@@ -1155,6 +1155,76 @@ class FinalizerRunTests(unittest.TestCase):
                 stderr,
             )
 
+    @staticmethod
+    def nonzero_cleanup(real_run_git):
+        def run_git(repo: Path, args, *, check: bool = True):
+            if list(args[:3]) == ["worktree", "remove", "--force"]:
+                return subprocess.CompletedProcess(
+                    ["git", *args], 1, b"", b"fatal: remove refused\n"
+                )
+            if list(args[:2]) == ["worktree", "prune"]:
+                return subprocess.CompletedProcess(["git", *args], 1, b"", b"")
+            return real_run_git(repo, args, check=check)
+
+        return run_git
+
+    def test_nonzero_cleanup_exit_keeps_success_and_logs_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(
+                    mock.patch(
+                        "mirror.run_git",
+                        side_effect=self.nonzero_cleanup(mirror.run_git),
+                    ),
+                ),
+            )
+            self.assertEqual(0, code)
+            self.assertIn(
+                "WARNING: could not remove temporary worktree: fatal: remove refused",
+                stderr,
+            )
+            self.assertIn(
+                "WARNING: could not prune worktrees: git exited with status 1",
+                stderr,
+            )
+
+    def test_nonzero_cleanup_exit_keeps_primary_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(
+                    mock.patch(
+                        "mirror.process_sources",
+                        side_effect=RuntimeError("primary failure"),
+                    ),
+                    mock.patch(
+                        "mirror.run_git",
+                        side_effect=self.nonzero_cleanup(mirror.run_git),
+                    ),
+                ),
+            )
+            self.assertEqual(1, code)
+            self.assertIn("ERROR: primary failure", stderr)
+            self.assertIn(
+                "WARNING: could not remove temporary worktree: fatal: remove refused",
+                stderr,
+            )
+            self.assertIn(
+                "WARNING: could not prune worktrees: git exited with status 1",
+                stderr,
+            )
+
 
 class HashIntegrityTests(unittest.TestCase):
     def test_manifest_sha256_mismatch_fails_before_commit(self) -> None:

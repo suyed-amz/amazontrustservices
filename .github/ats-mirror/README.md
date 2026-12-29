@@ -126,8 +126,9 @@ report one archive line after the results table:
 A summary-write failure is fatal when no primary run error exists because the
 summary is the operator's evidence; the run logs `ERROR: run failed because
 the job summary could not be written`. Cleanup failures (worktree removal,
-worktree prune, temporary-directory removal) only emit warnings and do not
-change the run result. If a primary error exists, it always propagates even
+worktree prune, temporary-directory removal), whether the step raises or its
+Git command exits non-zero, only emit warnings and do not change the run
+result. If a primary error exists, it always propagates even
 when archive-state, summary, or cleanup finalization also fails.
 
 ## Run summary

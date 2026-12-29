@@ -457,6 +457,11 @@ def error_message(error: BaseException) -> str:
     return message or type(error).__name__
 
 
+def git_failure_reason(result: subprocess.CompletedProcess[bytes]) -> str:
+    stderr = result.stderr.decode(errors="replace").strip() if result.stderr else ""
+    return stderr or f"git exited with status {result.returncode}"
+
+
 def tag_name(source_id: str, commit: str) -> str:
     # TODO(prod): Use the manifest's CP/CPS version in the tag format.
     return f"dev/{source_id}/{commit[:12]}"
@@ -1172,14 +1177,26 @@ def run() -> int:
                     log("ERROR: run failed because the job summary could not be written")
                 result = 1
             try:
-                run_git(repository, ["worktree", "remove", "--force", str(worktree)], check=False)
+                removed = run_git(
+                    repository, ["worktree", "remove", "--force", str(worktree)], check=False
+                )
+                if removed.returncode != 0:
+                    log(
+                        "WARNING: could not remove temporary worktree: "
+                        f"{git_failure_reason(removed)}"
+                    )
             except Exception as error:
                 log(
                     "WARNING: could not remove temporary worktree: "
                     f"{error_message(error)}"
                 )
             try:
-                run_git(repository, ["worktree", "prune"], check=False)
+                pruned = run_git(repository, ["worktree", "prune"], check=False)
+                if pruned.returncode != 0:
+                    log(
+                        "WARNING: could not prune worktrees: "
+                        f"{git_failure_reason(pruned)}"
+                    )
             except Exception as error:
                 log(
                     "WARNING: could not prune worktrees: "
