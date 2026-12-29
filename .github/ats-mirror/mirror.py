@@ -329,7 +329,7 @@ def sanitize_text(value: str) -> str:
 
 
 def wrap_commit_line(line: str) -> str:
-    if line.startswith(("Source: ", "SHA-256: ")):
+    if line.startswith(("Source: ", "SHA-256: ", "Version: ", "Effective date: ")):
         return line
     return textwrap.fill(line, width=72, break_long_words=False, break_on_hyphens=False)
 
@@ -380,16 +380,6 @@ def mirror_commit_message(
     return "\n".join(lines)
 
 
-def archive_row_count(archive_content: bytes | None) -> int:
-    if archive_content is None:
-        return 0
-    try:
-        payload = json.loads(archive_content.decode("utf-8"))
-        return len(payload["artifacts"]["cpCps"])
-    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
-        return 0
-
-
 def blob_sha256_or_none(worktree: Path, ref: str, dest: str) -> str | None:
     result = run_git(worktree, ["cat-file", "blob", f"{ref}:{dest}"], check=False)
     if result.returncode != 0:
@@ -401,30 +391,51 @@ def archive_summary_line(
     rendered_hash: str | None,
     target_hash: str | None,
     rows: int = 0,
-    updated_commit: str | None = None,
+    *,
+    processed: bool = False,
+    commit: str | None = None,
+    pushed: bool = False,
+    run_failed: bool = False,
 ) -> str:
+    """Describe archive.json once the target branch's copy has been read.
+
+    Before the sources are processed only UNCHANGED or NOT EVALUATED can be
+    known. UPDATED requires a verified push of the commit that changed it.
+    """
+
     if rendered_hash is None:
         return "archive.json: NOT EVALUATED"
-    digest = rendered_hash[:12]
+    state = f"{rows} rows, sha256 {rendered_hash[:12]}"
     if rendered_hash == target_hash:
-        return f"archive.json: UNCHANGED - {rows} rows, sha256 {digest}"
-    if updated_commit is not None:
-        return f"archive.json: UPDATED - {rows} rows, sha256 {digest} - in commit {updated_commit[:12]}"
+        return f"archive.json: UNCHANGED - {state}"
+    if commit is not None:
+        if pushed:
+            return f"archive.json: UPDATED - {state} - in commit {commit[:12]}"
+        return (
+            f"archive.json: NOT PUSHED - {state} - committed locally in "
+            f"{commit[:12]}, push not verified"
+        )
+    if not processed:
+        return "archive.json: NOT EVALUATED"
+    reason = "no Markdown was mirrored" if run_failed else "no Markdown changed"
     return (
-        "archive.json: PENDING - archive section changed but no Markdown changed; "
+        f"archive.json: PENDING - archive section changed but {reason}; "
         "archive-only commits are not supported yet"
     )
 
 
-def archive_commit_for_changes(worktree: Path, changed: list[tuple[Source, str, str]]) -> str | None:
-    for _source, _fetched_hash, commit in changed:
-        files = run_git(
-            worktree,
-            ["diff-tree", "--no-commit-id", "--name-only", "-r", commit],
-        ).stdout.decode().splitlines()
-        if ARCHIVE_DEST in files:
-            return commit
-    return None
+def first_archive_commit(worktree: Path, base: str) -> str | None:
+    """Return the first commit after base that changed archive.json."""
+
+    result = run_git(
+        worktree,
+        ["log", "--reverse", "--format=%H", f"{base}..HEAD", "--", ARCHIVE_DEST],
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    commits = result.stdout.decode().split()
+    return commits[0] if commits else None
 
 
 def log(message: str) -> None:
@@ -770,7 +781,7 @@ def process_sources(
     remote: str,
     target_branch_exists: bool = True,
     archive_content: bytes | None = None,
-    archive_row_count_value: int | None = None,
+    archive_row_count_value: int = 0,
     allowed_origin: tuple[str, str, int] | None = None,
 ) -> tuple[list[tuple[Source, str, str]], list[RetagCandidate], bool]:
     changed: list[tuple[Source, str, str]] = []
@@ -780,11 +791,6 @@ def process_sources(
     archive_needs_update = (
         archive_hash is not None
         and blob_sha256_or_none(worktree, "HEAD", ARCHIVE_DEST) != archive_hash
-    )
-    rendered_archive_rows = (
-        archive_row_count_value
-        if archive_row_count_value is not None
-        else archive_row_count(archive_content)
     )
     # TODO(prod): Decide whether one failed entry should block or partially publish a multi-entry manifest.
     failed = False
@@ -919,7 +925,7 @@ def process_sources(
             source,
             fetched_hash,
             archive_updated=archive_needs_update,
-            archive_row_count=rendered_archive_rows,
+            archive_row_count=archive_row_count_value,
         )
         run_git(
             worktree,
@@ -1026,15 +1032,16 @@ def run() -> int:
         tmp_dir = Path(temporary_directory)
         worktree = tmp_dir / "worktree"
         aborted_error: str | None = None
+        rendered_archive_hash = sha256_bytes(archive_content) if archive_content is not None else None
+        target_archive_hash: str | None = None
+        target_archive_read = False
+        processed = False
+        pushed = False
+        failed = False
         try:
             run_git(repository, ["worktree", "add", "--detach", str(worktree), base])
-            rendered_archive_hash = sha256_bytes(archive_content) if archive_content is not None else None
             target_archive_hash = blob_sha256_or_none(worktree, "HEAD", ARCHIVE_DEST)
-            archive_summary = archive_summary_line(
-                rendered_archive_hash,
-                target_archive_hash,
-                len(manifest.archive_entries),
-            )
+            target_archive_read = True
             for source in sources:
                 validate_worktree_destination(worktree, source.dest)
             if archive_content is not None:
@@ -1050,7 +1057,7 @@ def run() -> int:
                 archive_row_count_value=len(manifest.archive_entries),
                 allowed_origin=allowed_origin,
             )
-            archive_update_commit = archive_commit_for_changes(worktree, changed)
+            processed = True
             if changed:
                 head_sha = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
                 push_and_verify(
@@ -1059,15 +1066,9 @@ def run() -> int:
                     target_branch,
                     head_sha,
                     changed,
-                    sha256_bytes(archive_content) if archive_content is not None else None,
+                    rendered_archive_hash,
                 )
-                if archive_update_commit is not None:
-                    archive_summary = archive_summary_line(
-                        rendered_archive_hash,
-                        target_archive_hash,
-                        len(manifest.archive_entries),
-                        archive_update_commit,
-                    )
+                pushed = True
                 for source, _fetched_hash, commit in changed:
                     tag = tag_name(source.id, commit)
                     run_git(worktree, ["push", remote, f"{commit}:refs/tags/{tag}"])
@@ -1112,6 +1113,16 @@ def run() -> int:
             raise
         finally:
             try:
+                if target_archive_read:
+                    archive_summary = archive_summary_line(
+                        rendered_archive_hash,
+                        target_archive_hash,
+                        len(manifest.archive_entries),
+                        processed=processed,
+                        commit=first_archive_commit(worktree, base),
+                        pushed=pushed,
+                        run_failed=failed or aborted_error is not None,
+                    )
                 write_summary(
                     rows,
                     remote,

@@ -86,7 +86,12 @@ Version: <version>
 Effective date: <effectiveDate>
 ```
 
-Prose is wrapped at 72 columns. URLs remain unbroken. The final Version and
+When the commit carries the same `archive.json` bytes as the target branch,
+the archive line reads `Archive index: archive.json unchanged`. With several
+changed entries in one run, only the first commit changes `archive.json`.
+
+Prose is wrapped at 72 columns. The Source, SHA-256, Version, and Effective
+date lines are never wrapped, so URLs remain unbroken. The final Version and
 Effective date lines are trailers. Tag recovery accepts both this subject and
 the legacy `mirror: update <id> (sha256 <12>)` subject, provided the author and
 committer are the mirror bot.
@@ -96,16 +101,24 @@ The workflow generates repo-root `archive.json` from the selected entity's
 contain only `id`, `version`, `effectiveDate`, and full `pdf` and/or `md` URLs.
 Rows are sorted by id and dot-separated integer version, and the JSON uses
 stable key order, two-space indentation, and a trailing newline. An archive
-change with no Markdown change is not committed yet. The summary and log report
-one archive line after the results table:
+change with no Markdown change is not committed yet. The summary and stdout
+report one archive line after the results table:
 
 - `UPDATED - <n> rows, sha256 <12> - in commit <12>` when the archive changed
-  in a pushed commit.
+  and the push was verified. The commit is the first one that changed
+  `archive.json`.
 - `UNCHANGED - <n> rows, sha256 <12>` when the rendered bytes match the target
   branch.
+- `NOT PUSHED - <n> rows, sha256 <12> - committed locally in <12>, push not
+  verified` when the archive was committed but the push or its verification
+  failed.
 - `PENDING - archive section changed but no Markdown changed; archive-only
-  commits are not supported yet` when only the archive changed.
-- `NOT EVALUATED` when the run fails before rendering.
+  commits are not supported yet` when only the archive changed. The run exits
+  as it would without the archive change. When a Markdown entry failed, the
+  line says `no Markdown was mirrored` instead.
+- `NOT EVALUATED` when the run stops before the target branch's
+  `archive.json` is read, or before the entries are processed when the archive
+  differs.
 
 ## Run summary
 
@@ -127,11 +140,13 @@ be created from. `RETAGGED` means the fetched blob was unchanged and a missing
 tag for that bot-authored destination commit was pushed. Tag recovery is
 eligible only when both author and committer are the mirror bot and the subject
 matches either `mirror: update <id> to v<version> (sha256 <first 12 hex>)` or the
-legacy `mirror: update <id> (sha256 <first 12 hex>)` format. Ineligible commits
-and failed recovery gates are `FAILED`; successful missing-tag recovery is
-`RETAGGED`. `FAILED` means the source could not be published or a gate failed.
-Pipe and backslash characters are escaped for Markdown tables. The headline is
-also written to stdout.
+legacy `mirror: update <id> (sha256 <first 12 hex>)` format. A skipped entry
+whose last destination commit is not eligible stays `SKIPPED` and gets no tag.
+Only a failed recovery gate (reading the destination commit or checking or
+pushing its tag) is `FAILED`; successful missing-tag recovery is `RETAGGED`.
+`FAILED` means the source could not be published or a gate failed. Pipe and
+backslash characters are escaped for Markdown tables. The headline and the
+archive line are also written to stdout.
 
 ## Running
 
