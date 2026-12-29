@@ -328,6 +328,105 @@ def sanitize_text(value: str) -> str:
     return "".join(char if char.isprintable() else " " for char in value)
 
 
+def wrap_commit_line(line: str) -> str:
+    if line.startswith(("Source: ", "SHA-256: ")):
+        return line
+    return textwrap.fill(line, width=72, break_long_words=False, break_on_hyphens=False)
+
+
+def legacy_commit_subject(source: Source, fetched_hash: str) -> str:
+    return f"mirror: update {sanitize_text(source.id)} (sha256 {fetched_hash[:12]})"
+
+
+def mirror_commit_subject(source: Source, fetched_hash: str) -> str:
+    if source.version is None:
+        return legacy_commit_subject(source, fetched_hash)
+    return (
+        f"mirror: update {sanitize_text(source.id)} to v{sanitize_text(source.version)} "
+        f"(sha256 {fetched_hash[:12]})"
+    )
+
+
+def mirror_commit_message(
+    source: Source,
+    fetched_hash: str,
+    *,
+    archive_updated: bool,
+    archive_row_count: int,
+) -> str:
+    if source.version is None or source.effective_date is None:
+        return legacy_commit_subject(source, fetched_hash)
+    prose = (
+        f"Mirror version {sanitize_text(source.version)} of {sanitize_text(source.id)}, "
+        f"effective {sanitize_text(source.effective_date)}, from the authoritative website copy."
+    )
+    archive_state = (
+        f"archive.json updated ({archive_row_count} rows)"
+        if archive_updated
+        else "archive.json unchanged"
+    )
+    lines = [
+        mirror_commit_subject(source, fetched_hash),
+        "",
+        wrap_commit_line(prose),
+        "",
+        wrap_commit_line(f"Source: {sanitize_text(source.url)}"),
+        wrap_commit_line(f"SHA-256: {fetched_hash}"),
+        wrap_commit_line(f"Archive index: {archive_state}"),
+        "",
+        wrap_commit_line(f"Version: {sanitize_text(source.version)}"),
+        wrap_commit_line(f"Effective date: {sanitize_text(source.effective_date)}"),
+    ]
+    return "\n".join(lines)
+
+
+def archive_row_count(archive_content: bytes | None) -> int:
+    if archive_content is None:
+        return 0
+    try:
+        payload = json.loads(archive_content.decode("utf-8"))
+        return len(payload["artifacts"]["cpCps"])
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
+        return 0
+
+
+def blob_sha256_or_none(worktree: Path, ref: str, dest: str) -> str | None:
+    result = run_git(worktree, ["cat-file", "blob", f"{ref}:{dest}"], check=False)
+    if result.returncode != 0:
+        return None
+    return sha256_bytes(result.stdout)
+
+
+def archive_summary_line(
+    rendered_hash: str | None,
+    target_hash: str | None,
+    rows: int = 0,
+    updated_commit: str | None = None,
+) -> str:
+    if rendered_hash is None:
+        return "archive.json: NOT EVALUATED"
+    digest = rendered_hash[:12]
+    if rendered_hash == target_hash:
+        return f"archive.json: UNCHANGED - {rows} rows, sha256 {digest}"
+    if updated_commit is not None:
+        return f"archive.json: UPDATED - {rows} rows, sha256 {digest} - in commit {updated_commit[:12]}"
+    return (
+        "archive.json: PENDING - archive section changed but no Markdown changed; "
+        "archive-only commits are not supported yet"
+    )
+
+
+def archive_commit_for_changes(worktree: Path, changed: list[tuple[Source, str, str]]) -> str | None:
+    for _source, _fetched_hash, commit in changed:
+        files = run_git(
+            worktree,
+            ["diff-tree", "--no-commit-id", "--name-only", "-r", commit],
+        ).stdout.decode().splitlines()
+        if ARCHIVE_DEST in files:
+            return commit
+    return None
+
+
 def log(message: str) -> None:
     print(sanitize_text(message), file=sys.stderr)
 
@@ -548,6 +647,7 @@ def render_summary(
     target_branch: str,
     *,
     aborted_error: str | None = None,
+    archive_summary: str = "archive.json: NOT EVALUATED",
 ) -> str:
     rows = list(rows)
     lines = [
@@ -577,6 +677,7 @@ def render_summary(
             escape_table_cell(row.tag),
         ]
         lines.append("| " + " | ".join(cells) + " |")
+    lines.extend(["", sanitize_text(archive_summary)])
     return "\n".join(lines) + "\n"
 
 
@@ -586,12 +687,20 @@ def write_summary(
     target_branch: str,
     *,
     aborted_error: str | None = None,
+    archive_summary: str = "archive.json: NOT EVALUATED",
 ) -> None:
     headline = run_headline(rows, aborted=aborted_error is not None)
-    summary = render_summary(rows, remote, target_branch, aborted_error=aborted_error)
+    summary = render_summary(
+        rows,
+        remote,
+        target_branch,
+        aborted_error=aborted_error,
+        archive_summary=archive_summary,
+    )
     print(headline)
     if aborted_error is not None:
         print(f"Run aborted: {escape_table_cell(aborted_error)}")
+    print(sanitize_text(archive_summary))
     print(summary, file=sys.stderr, end="")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -661,11 +770,22 @@ def process_sources(
     remote: str,
     target_branch_exists: bool = True,
     archive_content: bytes | None = None,
+    archive_row_count_value: int | None = None,
     allowed_origin: tuple[str, str, int] | None = None,
 ) -> tuple[list[tuple[Source, str, str]], list[RetagCandidate], bool]:
     changed: list[tuple[Source, str, str]] = []
     retags: list[RetagCandidate] = []
     base_commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
+    archive_hash = sha256_bytes(archive_content) if archive_content is not None else None
+    archive_needs_update = (
+        archive_hash is not None
+        and blob_sha256_or_none(worktree, "HEAD", ARCHIVE_DEST) != archive_hash
+    )
+    rendered_archive_rows = (
+        archive_row_count_value
+        if archive_row_count_value is not None
+        else archive_row_count(archive_content)
+    )
     # TODO(prod): Decide whether one failed entry should block or partially publish a multi-entry manifest.
     failed = False
     for source in sources:
@@ -761,8 +881,10 @@ def process_sources(
                         failed = True
                         log(f"FAIL {source.id}: could not parse destination commit {last_commit}")
                         continue
-                    expected_subject = f"mirror: update {source.id} (sha256 {fetched_hash[:12]})"
-                    if author == BOT_EMAIL and committer == BOT_EMAIL and subject == expected_subject:
+                    expected_subjects = {legacy_commit_subject(source, fetched_hash)}
+                    if source.version is not None:
+                        expected_subjects.add(mirror_commit_subject(source, fetched_hash))
+                    if author == BOT_EMAIL and committer == BOT_EMAIL and subject in expected_subjects:
                         tag = tag_name(source.id, last_commit)
                         tag_result = run_git(
                             worktree,
@@ -793,15 +915,12 @@ def process_sources(
             paths_to_stage.append(ARCHIVE_DEST)
         run_git(worktree, ["add", "--", *paths_to_stage])
         # TODO(prod): Create verified bot commits through the GitHub API instead of local unsigned commits.
-        commit_message = f"mirror: update {source.id} (sha256 {fetched_hash[:12]})"
-        if source.version is not None and source.effective_date is not None:
-            metadata_lines = (
-                f"Version: {sanitize_text(source.version)}",
-                f"Effective date: {sanitize_text(source.effective_date)}",
-            )
-            commit_message += "\n\n" + "\n".join(
-                textwrap.fill(line, width=72) for line in metadata_lines
-            )
+        commit_message = mirror_commit_message(
+            source,
+            fetched_hash,
+            archive_updated=archive_needs_update,
+            archive_row_count=rendered_archive_rows,
+        )
         run_git(
             worktree,
             [
@@ -833,6 +952,7 @@ def process_sources(
                 )
         commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
         validate_ref(repo, f"refs/tags/{tag_name(source.id, commit)}")
+        archive_needs_update = False
         log(f"COMMIT {source.id}: {source.dest} at {commit} (sha256 {fetched_hash})")
         rows.append(
             SummaryRow(
@@ -858,6 +978,7 @@ def run() -> int:
     repository = repo_root()
     rows: list[SummaryRow] = []
     archive_content: bytes | None = None
+    archive_summary = "archive.json: NOT EVALUATED"
     allowed_origin: tuple[str, str, int] | None = None
 
     try:
@@ -881,12 +1002,24 @@ def run() -> int:
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
         aborted_error = error_message(error)
         log(f"ERROR: {aborted_error}")
-        write_summary(rows, remote, target_branch, aborted_error=aborted_error)
+        write_summary(
+            rows,
+            remote,
+            target_branch,
+            aborted_error=aborted_error,
+            archive_summary=archive_summary,
+        )
         return 1
     except BaseException as error:
         aborted_error = error_message(error)
         log(f"ERROR: {aborted_error}")
-        write_summary(rows, remote, target_branch, aborted_error=aborted_error)
+        write_summary(
+            rows,
+            remote,
+            target_branch,
+            aborted_error=aborted_error,
+            archive_summary=archive_summary,
+        )
         raise
 
     with tempfile.TemporaryDirectory(prefix="ats-mirror-") as temporary_directory:
@@ -895,6 +1028,13 @@ def run() -> int:
         aborted_error: str | None = None
         try:
             run_git(repository, ["worktree", "add", "--detach", str(worktree), base])
+            rendered_archive_hash = sha256_bytes(archive_content) if archive_content is not None else None
+            target_archive_hash = blob_sha256_or_none(worktree, "HEAD", ARCHIVE_DEST)
+            archive_summary = archive_summary_line(
+                rendered_archive_hash,
+                target_archive_hash,
+                len(manifest.archive_entries),
+            )
             for source in sources:
                 validate_worktree_destination(worktree, source.dest)
             if archive_content is not None:
@@ -907,8 +1047,10 @@ def run() -> int:
                 remote=remote,
                 target_branch_exists=target_branch_exists,
                 archive_content=archive_content,
+                archive_row_count_value=len(manifest.archive_entries),
                 allowed_origin=allowed_origin,
             )
+            archive_update_commit = archive_commit_for_changes(worktree, changed)
             if changed:
                 head_sha = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
                 push_and_verify(
@@ -919,6 +1061,13 @@ def run() -> int:
                     changed,
                     sha256_bytes(archive_content) if archive_content is not None else None,
                 )
+                if archive_update_commit is not None:
+                    archive_summary = archive_summary_line(
+                        rendered_archive_hash,
+                        target_archive_hash,
+                        len(manifest.archive_entries),
+                        archive_update_commit,
+                    )
                 for source, _fetched_hash, commit in changed:
                     tag = tag_name(source.id, commit)
                     run_git(worktree, ["push", remote, f"{commit}:refs/tags/{tag}"])
@@ -963,7 +1112,13 @@ def run() -> int:
             raise
         finally:
             try:
-                write_summary(rows, remote, target_branch, aborted_error=aborted_error)
+                write_summary(
+                    rows,
+                    remote,
+                    target_branch,
+                    aborted_error=aborted_error,
+                    archive_summary=archive_summary,
+                )
             finally:
                 run_git(repository, ["worktree", "remove", "--force", str(worktree)], check=False)
                 run_git(repository, ["worktree", "prune"], check=False)

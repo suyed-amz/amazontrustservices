@@ -45,8 +45,8 @@ For each live entry:
    Git blob using `git cat-file blob <rev>:<path>`, never with a worktree file.
 4. **Stage the commit.** Stage each changed Markdown file with `archive.json`.
 5. **Verify the staged commit locally.** Commit each changed file separately
-   with `mirror: update <id> (sha256 <first 12 hex>)`, then verify every
-   changed Markdown blob and the staged `archive.json` blob with `git cat-file`.
+   with the readable mirror message described below, then verify every changed
+   Markdown blob and the staged `archive.json` blob with `git cat-file`.
 
 After all entries, if anything was committed:
 
@@ -67,14 +67,45 @@ during cleanup.
 The current destination allowlist contains only `cp-cps/`. The eventual target
 branch is `main`; development runs remain restricted to `mirror-*` branches.
 
-## Archive index
+## Commit message
+
+Each new mirror commit uses the source id, version, and short content hash in
+its subject:
+
+```text
+mirror: update <id> to v<version> (sha256 <12>)
+
+Mirror version <version> of <id>, effective <effectiveDate>, from the
+authoritative website copy.
+
+Source: <full .md URL>
+SHA-256: <full 64-hex>
+Archive index: archive.json updated (<n> rows)
+
+Version: <version>
+Effective date: <effectiveDate>
+```
+
+Prose is wrapped at 72 columns. URLs remain unbroken. The final Version and
+Effective date lines are trailers. Tag recovery accepts both this subject and
+the legacy `mirror: update <id> (sha256 <12>)` subject, provided the author and
+committer are the mirror bot.
 
 The workflow generates repo-root `archive.json` from the selected entity's
 `cpCps.archive` rows in the same commit as any changed Markdown. Archive rows
 contain only `id`, `version`, `effectiveDate`, and full `pdf` and/or `md` URLs.
 Rows are sorted by id and dot-separated integer version, and the JSON uses
 stable key order, two-space indentation, and a trailing newline. An archive
-change with no Markdown change is not committed yet.
+change with no Markdown change is not committed yet. The summary and log report
+one archive line after the results table:
+
+- `UPDATED - <n> rows, sha256 <12> - in commit <12>` when the archive changed
+  in a pushed commit.
+- `UNCHANGED - <n> rows, sha256 <12>` when the rendered bytes match the target
+  branch.
+- `PENDING - archive section changed but no Markdown changed; archive-only
+  commits are not supported yet` when only the archive changed.
+- `NOT EVALUATED` when the run fails before rendering.
 
 ## Run summary
 
@@ -86,6 +117,8 @@ The run summary starts with a headline and then renders one row per source:
 | outcome | id | url | status | bytes | sha256 | action | commit | tag |
 |---|---|---|---|---|---|---|---|---|
 | NEW | ... | ... | 200 | ... | `...` | tagged | <12-char commit> | dev/<id>/<12-char commit> |
+
+archive.json: UPDATED - <n> rows, sha256 <12> - in commit <12>
 ```
 
 `NEW` means the file was committed, pushed, and tagged in this run. `SKIPPED`
@@ -93,11 +126,12 @@ means the fetched blob matches the target branch, or the base commit it would
 be created from. `RETAGGED` means the fetched blob was unchanged and a missing
 tag for that bot-authored destination commit was pushed. Tag recovery is
 eligible only when both author and committer are the mirror bot and the subject
-is exactly `mirror: update <id> (sha256 <first 12 hex>)`; that subject format
-is load-bearing. Ineligible commits and failed recovery gates are `FAILED`;
-successful missing-tag recovery is `RETAGGED`. `FAILED` means the source could
-not be published or a gate failed. Pipe and backslash characters are escaped
-for Markdown tables. The headline is also written to stdout.
+matches either `mirror: update <id> to v<version> (sha256 <first 12 hex>)` or the
+legacy `mirror: update <id> (sha256 <first 12 hex>)` format. Ineligible commits
+and failed recovery gates are `FAILED`; successful missing-tag recovery is
+`RETAGGED`. `FAILED` means the source could not be published or a gate failed.
+Pipe and backslash characters are escaped for Markdown tables. The headline is
+also written to stdout.
 
 ## Running
 

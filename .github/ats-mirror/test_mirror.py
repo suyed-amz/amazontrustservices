@@ -696,11 +696,15 @@ class ArchiveTests(unittest.TestCase):
                     remote=str(remote),
                     target_branch_exists=False,
                     archive_content=archive,
+                    archive_row_count_value=0,
                 )
             self.assertFalse(failed)
             self.assertEqual(1, len(changed))
             commit = git(repository, "rev-parse", "HEAD").stdout.strip()
             self.assertEqual(archive, git(repository, "show", f"{commit}:{mirror.ARCHIVE_DEST}").stdout.encode())
+            self.assertIn("Archive index: archive.json updated (0 rows)", git(repository, "show", "-s", "--format=%B", commit).stdout)
+            self.assertIn("Source: https://example.test/one.md", git(repository, "show", "-s", "--format=%B", commit).stdout)
+            self.assertIn(f"SHA-256: {hashlib.sha256(body).hexdigest()}", git(repository, "show", "-s", "--format=%B", commit).stdout)
             self.assertIn("Version: 2.7", git(repository, "show", "-s", "--format=%B", commit).stdout)
             self.assertIn("Effective date: 2026-01-15", git(repository, "show", "-s", "--format=%B", commit).stdout)
 
@@ -1236,7 +1240,43 @@ class GateTests(unittest.TestCase):
             self.assertEqual(second_commit, retags[0].commit)
             self.assertIn("FAIL first: could not parse destination commit", stderr.getvalue())
 
-    def test_bot_email_without_mirror_commit_message_is_not_retagged(self) -> None:
+    def test_new_commit_subject_is_retagged_when_tag_is_missing(self) -> None:
+        body = b"published content\n"
+        source_data = dict(GOOD_SOURCE)
+        source = Source(
+            source_data["id"],
+            source_data["url"],
+            source_data["dest"],
+            version="2.7",
+            effective_date="2026-01-15",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            message = mirror.mirror_commit_message(
+                source,
+                hashlib.sha256(body).hexdigest(),
+                archive_updated=False,
+                archive_row_count=0,
+            )
+            add_bot_source_commit(repository, source_data, body, message)
+            seed_remote_branch(repository, remote)
+            rows: list[SummaryRow] = []
+            with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                changed, retags, failed = mirror.process_sources(
+                    repository,
+                    repository,
+                    [source],
+                    rows,
+                    remote=str(remote),
+                    target_branch_exists=True,
+                )
+            self.assertFalse(failed)
+            self.assertEqual([], changed)
+            self.assertEqual(1, len(retags))
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
@@ -1945,7 +1985,22 @@ class SummaryRenderingTests(unittest.TestCase):
             ),
         ]
 
-    def test_summary_has_outcome_identifiers_and_escaped_cells(self) -> None:
+    def test_archive_summary_reports_updated_unchanged_and_pending(self) -> None:
+        rendered_hash = "a" * 64
+        self.assertEqual(
+            "archive.json: UPDATED - 3 rows, sha256 aaaaaaaaaaaa - in commit 123456789abc",
+            mirror.archive_summary_line(rendered_hash, "b" * 64, 3, "123456789abcdef"),
+        )
+        self.assertEqual(
+            "archive.json: UNCHANGED - 3 rows, sha256 aaaaaaaaaaaa",
+            mirror.archive_summary_line(rendered_hash, rendered_hash, 3),
+        )
+        self.assertEqual(
+            "archive.json: PENDING - archive section changed but no Markdown changed; archive-only commits are not supported yet",
+            mirror.archive_summary_line(rendered_hash, "b" * 64, 3),
+        )
+        self.assertEqual("archive.json: NOT EVALUATED", mirror.archive_summary_line(None, None))
+
         summary = render_summary(self.rows, "origin", "mirror-dev")
         self.assertIn("### ATS mirror -> `mirror-dev` on `origin`", summary)
         self.assertIn("**Result: FAILED** - 1 new, 1 skipped, 0 retagged, 1 failed", summary)
@@ -1961,6 +2016,7 @@ class SummaryRenderingTests(unittest.TestCase):
             "| SKIPPED | same-source | https://example.test/same.md | 200 | 25 | `samehash` | skipped | fedcba987654 | - |",
             summary,
         )
+        self.assertIn("archive.json: NOT EVALUATED", summary)
         self.assertIn(
             "| FAILED | missing-source | https://example.test/missing.md | 404 | - | `-` | failed | - | - |",
             summary,
@@ -2013,7 +2069,11 @@ class SummaryRenderingTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False),
         ):
             write_summary([self.rows[0]], "origin", "mirror-dev")
-        self.assertEqual("**Result: CHANGED** - 1 new, 0 skipped, 0 retagged, 0 failed\n", stdout.getvalue())
+        self.assertEqual(
+            "**Result: CHANGED** - 1 new, 0 skipped, 0 retagged, 0 failed\n"
+            "archive.json: NOT EVALUATED\n",
+            stdout.getvalue(),
+        )
 
 
 if __name__ == "__main__":
