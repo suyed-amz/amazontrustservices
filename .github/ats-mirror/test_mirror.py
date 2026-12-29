@@ -837,8 +837,8 @@ class FinalizerRunTests(unittest.TestCase):
                 ),
             )
             self.assertEqual(1, code)
-            self.assertIn("ERROR:", stderr)
-            self.assertIn("push", stderr.lower())
+            self.assertRegex(stderr, r"ERROR: Command .*'push', 'origin'")
+            self.assertIn("[rejected]", stderr)
             self.assertIn(
                 "WARNING: could not write job summary: summary unavailable", stderr
             )
@@ -866,18 +866,19 @@ class FinalizerRunTests(unittest.TestCase):
                     self.fetch,
                     extra_patches=(
                         mock.patch(
-                            "mirror.process_sources", side_effect=SystemExit(23)
+                            "mirror.process_sources", side_effect=SystemExit("boom")
                         ),
                         mock.patch("mirror.run_git", side_effect=fail_remove),
                     ),
                 )
-            self.assertEqual(23, raised.exception.code)
+            self.assertEqual("boom", raised.exception.code)
             self.assertEqual(["remove", "prune"], cleanup_calls)
 
     def test_keyboard_interrupt_survives_summary_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, _remote = make_repository(root)
+            stderr = io.StringIO()
             with self.assertRaises(KeyboardInterrupt):
                 run_main(
                     root,
@@ -892,8 +893,193 @@ class FinalizerRunTests(unittest.TestCase):
                             "mirror.write_summary",
                             side_effect=OSError("summary unavailable"),
                         ),
+                        mock.patch("mirror.log", side_effect=lambda message: print(message, file=stderr)),
                     ),
                 )
+            self.assertIn(
+                "WARNING: could not write job summary: summary unavailable",
+                stderr.getvalue(),
+            )
+
+    def test_archive_lookup_git_failure_reports_not_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            real_run_git = mirror.run_git
+
+            def fail_archive_log(repo: Path, args, *, check: bool = True):
+                if list(args[:2]) == ["log", "--reverse"]:
+                    return subprocess.CompletedProcess(
+                        ["git", *args], 128, b"", b"fatal: bad revision"
+                    )
+                return real_run_git(repo, args, check=check)
+
+            code, stdout, stderr, summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(mock.patch("mirror.run_git", side_effect=fail_archive_log),),
+            )
+            self.assertEqual(0, code)
+            expected = (
+                "archive.json: NOT VERIFIED - could not determine the archive commit"
+            )
+            self.assertIn(expected, stdout.splitlines())
+            self.assertIn(expected, summary.splitlines())
+            self.assertNotIn("PENDING", summary)
+            self.assertNotIn("UPDATED", summary)
+            self.assertIn(
+                "WARNING: could not determine archive commit: "
+                "git log failed: fatal: bad revision",
+                stderr,
+            )
+
+    def test_unchanged_archive_skips_commit_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            self.assertEqual(0, run_main(root, repository, self.manifest(), self.fetch)[0])
+            with mock.patch(
+                "mirror.first_archive_commit", side_effect=AssertionError("called")
+            ) as lookup:
+                code, stdout, _stderr, _summary = run_main(
+                    root, repository, self.manifest(), self.fetch
+                )
+            self.assertEqual(0, code)
+            lookup.assert_not_called()
+            self.assertTrue(
+                any(line.startswith("archive.json: UNCHANGED") for line in stdout.splitlines())
+            )
+
+    def test_prune_failure_keeps_success_and_logs_both_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            real_run_git = mirror.run_git
+
+            def fail_cleanup(repo: Path, args, *, check: bool = True):
+                if list(args[:3]) == ["worktree", "remove", "--force"]:
+                    raise OSError("remove unavailable")
+                if list(args[:2]) == ["worktree", "prune"]:
+                    raise OSError("prune unavailable")
+                return real_run_git(repo, args, check=check)
+
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(mock.patch("mirror.run_git", side_effect=fail_cleanup),),
+            )
+            self.assertEqual(0, code)
+            self.assertIn(
+                "WARNING: could not remove temporary worktree: remove unavailable",
+                stderr,
+            )
+            self.assertIn(
+                "WARNING: could not prune worktrees: prune unavailable", stderr
+            )
+
+    def test_temporary_directory_removal_failure_keeps_success(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                extra_patches=(
+                    mock.patch("mirror.shutil.rmtree", side_effect=OSError("rmtree failed")),
+                ),
+            )
+            self.assertEqual(0, code)
+            self.assertIn(
+                "WARNING: could not remove temporary directory: rmtree failed", stderr
+            )
+            self.assertNotIn("ERROR:", stderr)
+
+    def test_temporary_directory_removal_failure_keeps_primary_exception(self) -> None:
+        for primary in (SystemExit("boom"), KeyboardInterrupt()):
+            with self.subTest(primary=type(primary).__name__), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository, _remote = make_repository(root)
+                stderr = io.StringIO()
+                with self.assertRaises(type(primary)) as raised:
+                    run_main(
+                        root,
+                        repository,
+                        self.manifest(),
+                        self.fetch,
+                        extra_patches=(
+                            mock.patch("mirror.process_sources", side_effect=primary),
+                            mock.patch(
+                                "mirror.shutil.rmtree", side_effect=OSError("rmtree failed")
+                            ),
+                            mock.patch(
+                                "mirror.log",
+                                side_effect=lambda message: print(message, file=stderr),
+                            ),
+                        ),
+                    )
+                self.assertIs(primary, raised.exception)
+                self.assertIn(
+                    "WARNING: could not remove temporary directory: rmtree failed",
+                    stderr.getvalue(),
+                )
+
+    def test_early_abort_summary_failure_keeps_original_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            code, _stdout, stderr, _summary = run_main(
+                root,
+                repository,
+                self.manifest(),
+                self.fetch,
+                base_url="",
+                extra_patches=(
+                    mock.patch(
+                        "mirror.write_summary",
+                        side_effect=OSError("summary unavailable"),
+                    ),
+                ),
+            )
+            self.assertEqual(1, code)
+            self.assertIn("ERROR: BASE_URL is required", stderr)
+            self.assertIn(
+                "WARNING: could not write job summary: summary unavailable", stderr
+            )
+
+    def test_early_keyboard_interrupt_survives_summary_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, _remote = make_repository(root)
+            stderr = io.StringIO()
+            with self.assertRaises(KeyboardInterrupt):
+                run_main(
+                    root,
+                    repository,
+                    self.manifest(),
+                    self.fetch,
+                    extra_patches=(
+                        mock.patch("mirror.remote_base", side_effect=KeyboardInterrupt),
+                        mock.patch(
+                            "mirror.write_summary",
+                            side_effect=OSError("summary unavailable"),
+                        ),
+                        mock.patch(
+                            "mirror.log",
+                            side_effect=lambda message: print(message, file=stderr),
+                        ),
+                    ),
+                )
+            self.assertIn("ERROR: KeyboardInterrupt", stderr.getvalue())
+            self.assertIn(
+                "WARNING: could not write job summary: summary unavailable",
+                stderr.getvalue(),
+            )
 
     def test_archive_lookup_failure_reports_not_verified(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -939,6 +1125,10 @@ class FinalizerRunTests(unittest.TestCase):
             self.assertEqual(1, code)
             self.assertIn(
                 "WARNING: could not write job summary: summary unavailable", stderr
+            )
+            self.assertIn(
+                "ERROR: run failed because the job summary could not be written",
+                stderr,
             )
 
     def test_cleanup_failure_keeps_success_and_logs_warning(self) -> None:

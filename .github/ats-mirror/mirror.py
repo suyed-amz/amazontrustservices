@@ -1042,8 +1042,8 @@ def run() -> int:
             )
         raise
 
-    with tempfile.TemporaryDirectory(prefix="ats-mirror-") as temporary_directory:
-        tmp_dir = Path(temporary_directory)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ats-mirror-"))
+    try:
         worktree = tmp_dir / "worktree"
         aborted_error: str | None = None
         rendered_archive_hash = sha256_bytes(archive_content) if archive_content is not None else None
@@ -1129,7 +1129,9 @@ def run() -> int:
         finally:
             try:
                 if target_archive_read:
-                    archive_commit = first_archive_commit(worktree, base)
+                    archive_commit = None
+                    if rendered_archive_hash not in (None, target_archive_hash):
+                        archive_commit = first_archive_commit(worktree, base)
                     archive_summary = archive_summary_line(
                         rendered_archive_hash,
                         target_archive_hash,
@@ -1166,6 +1168,8 @@ def run() -> int:
 
             # Summary evidence is required for a clean run; cleanup is best effort.
             if summary_failed and aborted_error is None:
+                if result == 0:
+                    log("ERROR: run failed because the job summary could not be written")
                 result = 1
             try:
                 run_git(repository, ["worktree", "remove", "--force", str(worktree)], check=False)
@@ -1183,6 +1187,15 @@ def run() -> int:
                 )
 
         return result
+    finally:
+        # Removing the temporary directory never changes the run's result.
+        try:
+            shutil.rmtree(tmp_dir)
+        except Exception as error:
+            log(
+                "WARNING: could not remove temporary directory: "
+                f"{error_message(error)}"
+            )
 
 
 def main() -> int:

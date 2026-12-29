@@ -61,8 +61,8 @@ After all entries, if anything was committed:
 An entry that fails to fetch or fails its hash check is reported and makes the
 run exit non-zero; other entries continue to be processed. A summary table is
 printed to stderr and appended to `GITHUB_STEP_SUMMARY` when that variable is
-set. The temporary worktree is removed and Git worktree metadata is pruned
-during cleanup.
+set. The temporary worktree is removed, Git worktree metadata is pruned, and
+the temporary directory is deleted during cleanup.
 
 The current destination allowlist contains only `cp-cps/`. The eventual target
 branch is `main`; development runs remain restricted to `mirror-*` branches.
@@ -124,8 +124,10 @@ report one archive line after the results table:
   differs.
 
 A summary-write failure is fatal when no primary run error exists because the
-summary is the operator's evidence. Cleanup failures only emit warnings and do
-not change the run result. If a primary error exists, it always propagates even
+summary is the operator's evidence; the run logs `ERROR: run failed because
+the job summary could not be written`. Cleanup failures (worktree removal,
+worktree prune, temporary-directory removal) only emit warnings and do not
+change the run result. If a primary error exists, it always propagates even
 when archive-state, summary, or cleanup finalization also fails.
 
 ## Run summary
