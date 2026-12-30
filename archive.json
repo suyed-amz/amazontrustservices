@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "artifacts": {
+    "cpCps": [
+      {
+        "id": "aescts-ats-cp-cps",
+        "version": "2.5",
+        "effectiveDate": "2026-03-18",
+        "pdf": "https://crht03wc4l.execute-api.us-east-1.amazonaws.com/prod/assets/repository/ats-cp-cps-2.5.pdf"
+      }
+    ]
+  }
+}
