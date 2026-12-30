@@ -136,28 +136,30 @@ when archive-state, summary, or cleanup finalization also fails.
 The run summary starts with a headline and then renders one row per source:
 
 ```text
-**Result: CHANGED** - 1 new, 0 skipped, 0 retagged, 0 failed
+**Result: CHANGED** - 1 added, 0 updated, 0 skipped, 0 retagged, 0 failed
 
 | outcome | id | url | status | bytes | sha256 | action | commit | tag |
 |---|---|---|---|---|---|---|---|---|
-| NEW | ... | ... | 200 | ... | `...` | tagged | <12-char commit> | dev/<id>/<12-char commit> |
+| ADDED | ... | ... | 200 | ... | `...` | tagged | <12-char commit> | dev/<id>/<12-char commit> |
 
 archive.json: UPDATED - <n> rows, sha256 <12> - in commit <12>
 ```
 
-`NEW` means the file was committed, pushed, and tagged in this run. `SKIPPED`
-means the fetched blob matches the target branch, or the base commit it would
-be created from. `RETAGGED` means the fetched blob was unchanged and a missing
-tag for that bot-authored destination commit was pushed. Tag recovery is
-eligible only when both author and committer are the mirror bot and the subject
-matches either `mirror: update <id> to v<version> (sha256 <first 12 hex>)` or the
-legacy `mirror: update <id> (sha256 <first 12 hex>)` format. A skipped entry
-whose last destination commit is not eligible stays `SKIPPED` and gets no tag.
-Only a failed recovery gate (reading the destination commit or checking or
-pushing its tag) is `FAILED`; successful missing-tag recovery is `RETAGGED`.
-`FAILED` means the source could not be published or a gate failed. Pipe and
-backslash characters are escaped for Markdown tables. The headline and the
-archive line are also written to stdout.
+`ADDED` means the destination file did not exist on the target branch base and
+was committed, pushed, and tagged in this run. `UPDATED` means the destination
+file existed with different bytes on the target branch base and was committed,
+pushed, and tagged in this run. `SKIPPED` means the fetched blob matches the
+target branch, or the base commit it would be created from. `RETAGGED` means the
+fetched blob was unchanged and a missing tag for that bot-authored destination
+commit was pushed. Tag recovery is eligible only when both author and committer
+are the mirror bot and the subject matches either `mirror: update <id> to
+v<version> (sha256 <first 12 hex>)` or the legacy `mirror: update <id> (sha256
+<first 12 hex>)` format. A skipped entry whose last destination commit is not
+eligible stays `SKIPPED` and gets no tag. Only a failed recovery gate (reading
+the destination commit or checking or pushing its tag) is `FAILED`; successful
+missing-tag recovery is `RETAGGED`. `FAILED` means the source could not be
+published or a gate failed. Pipe and backslash characters are escaped for
+Markdown tables. The headline and the archive line are also written to stdout.
 
 ## Running
 

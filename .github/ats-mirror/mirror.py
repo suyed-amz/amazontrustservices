@@ -641,21 +641,22 @@ def escape_table_cell(value: str) -> str:
 
 def run_headline(rows: Iterable[SummaryRow], *, aborted: bool = False) -> str:
     rows = list(rows)
-    new_count = sum(row.outcome == "NEW" for row in rows)
+    added_count = sum(row.outcome == "ADDED" for row in rows)
+    updated_count = sum(row.outcome == "UPDATED" for row in rows)
     skipped_count = sum(row.outcome == "SKIPPED" for row in rows)
     retagged_count = sum(row.outcome == "RETAGGED" for row in rows)
     failed_count = sum(row.outcome == "FAILED" for row in rows)
     if aborted or failed_count:
         result = "FAILED"
-    elif new_count:
+    elif added_count + updated_count:
         result = "CHANGED"
     elif retagged_count:
         result = "RETAGGED"
     else:
         result = "NO CHANGE"
     return (
-        f"**Result: {result}** - {new_count} new, {skipped_count} skipped, "
-        f"{retagged_count} retagged, {failed_count} failed"
+        f"**Result: {result}** - {added_count} added, {updated_count} updated, "
+        f"{skipped_count} skipped, {retagged_count} retagged, {failed_count} failed"
     )
 
 
@@ -762,7 +763,7 @@ def push_and_verify(
     remote_sha = run_git(worktree, ["rev-parse", "FETCH_HEAD"]).stdout.decode().strip()
     if remote_sha != head_sha:
         die(f"remote {target_branch} is at {remote_sha}, expected {head_sha}; no tags created")
-    for source, fetched_hash, _commit in changed:
+    for source, fetched_hash, _commit, _destination_existed in changed:
         remote_hash = sha256_blob(worktree, remote_sha, source.dest)
         if remote_hash != fetched_hash:
             die(
@@ -790,8 +791,8 @@ def process_sources(
     archive_content: bytes | None = None,
     archive_row_count_value: int = 0,
     allowed_origin: tuple[str, str, int] | None = None,
-) -> tuple[list[tuple[Source, str, str]], list[RetagCandidate], bool]:
-    changed: list[tuple[Source, str, str]] = []
+) -> tuple[list[tuple[Source, str, str, bool]], list[RetagCandidate], bool]:
+    changed: list[tuple[Source, str, str, bool]] = []
     retags: list[RetagCandidate] = []
     base_commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
     archive_hash = sha256_bytes(archive_content) if archive_content is not None else None
@@ -833,6 +834,9 @@ def process_sources(
             continue
         destination = worktree / source.dest
         validate_worktree_destination(worktree, source.dest)
+        destination_existed = (
+            blob_sha256_or_none(worktree, "HEAD", source.dest) is not None
+        )
         bytes_count = str(len(body))
         if existing_blob_matches(worktree, "HEAD", source.dest, fetched_hash):
             log(f"SKIP {source.id}: {source.dest} unchanged (sha256 {fetched_hash})")
@@ -980,7 +984,7 @@ def process_sources(
                 "-",
             )
         )
-        changed.append((source, fetched_hash, commit))
+        changed.append((source, fetched_hash, commit, destination_existed))
     return changed, retags, failed
 
 
@@ -1089,12 +1093,12 @@ def run() -> int:
                     rendered_archive_hash,
                 )
                 pushed = True
-                for source, _fetched_hash, commit in changed:
+                for source, _fetched_hash, commit, destination_existed in changed:
                     tag = tag_name(source.id, commit)
                     run_git(worktree, ["push", remote, f"{commit}:refs/tags/{tag}"])
                     for row in rows:
                         if row.id == source.id and row.action == "committed":
-                            row.outcome = "NEW"
+                            row.outcome = "UPDATED" if destination_existed else "ADDED"
                             row.commit = commit[:12]
                             row.tag = tag
                             row.action = "tagged"

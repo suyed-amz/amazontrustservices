@@ -703,6 +703,41 @@ class ArchiveSummaryRunTests(unittest.TestCase):
                 summary,
             )
 
+    def test_existing_local_file_on_new_target_is_updated(self) -> None:
+        source = {
+            "id": "one",
+            "url": f"{BASE_URL}/one.md",
+            "dest": "cp-cps/one.md",
+            "expected_sha256": hashlib.sha256(b"one content\n").hexdigest(),
+        }
+        manifest = manifest_for_sources([source])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            add_bot_source_commit(repository, source, b"old content\n")
+            self.assertEqual(
+                "",
+                git(
+                    repository,
+                    "ls-remote",
+                    "--heads",
+                    str(remote),
+                    "refs/heads/mirror-test",
+                ).stdout,
+            )
+
+            code, _stdout, _stderr, summary = run_main(
+                root, repository, manifest, self.fetch
+            )
+
+            self.assertEqual(0, code)
+            self.assertIn("| UPDATED | one |", summary)
+            self.assertIn(
+                "**Result: CHANGED** - 0 added, 1 updated, 0 skipped, "
+                "0 retagged, 0 failed",
+                summary,
+            )
+
     def test_unchanged_on_rerun(self) -> None:
         manifest = self.manifest()
         with tempfile.TemporaryDirectory() as directory:
@@ -928,7 +963,7 @@ class FinalizerRunTests(unittest.TestCase):
             self.assertIn(expected, stdout.splitlines())
             self.assertIn(expected, summary.splitlines())
             self.assertNotIn("PENDING", summary)
-            self.assertNotIn("UPDATED", summary)
+            self.assertNotIn("archive.json: UPDATED", summary)
             self.assertIn(
                 "WARNING: could not determine archive commit: "
                 "git log failed: fatal: bad revision",
@@ -1104,7 +1139,7 @@ class FinalizerRunTests(unittest.TestCase):
             self.assertIn(expected, stdout)
             self.assertIn(expected, summary)
             self.assertNotIn("PENDING", summary)
-            self.assertNotIn("UPDATED", summary)
+            self.assertNotIn("archive.json: UPDATED", summary)
 
     def test_summary_failure_makes_successful_run_fail(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2032,7 +2067,8 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(1, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("**Result: FAILED**", summary)
-            self.assertNotIn("| NEW |", summary)
+            self.assertNotIn("| ADDED |", summary)
+            self.assertNotIn("| UPDATED |", summary)
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test", check=False)
             tags = git(repository, "ls-remote", "--tags", str(remote), check=False)
             self.assertEqual("", branch.stdout)
@@ -2075,7 +2111,8 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(1, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("**Result: FAILED**", summary)
-            self.assertNotIn("| NEW |", summary)
+            self.assertNotIn("| ADDED |", summary)
+            self.assertNotIn("| UPDATED |", summary)
             self.assertIn("| FAILED |", summary)
             tags = git(repository, "ls-remote", "--tags", str(remote))
             self.assertEqual("", tags.stdout)
@@ -2143,7 +2180,8 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(1, mirror.main())
             first_summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("**Result: FAILED**", first_summary)
-            self.assertNotIn("| NEW |", first_summary)
+            self.assertNotIn("| ADDED |", first_summary)
+            self.assertNotIn("| UPDATED |", first_summary)
             self.assertIn("| FAILED |", first_summary)
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
             advanced_sha = branch.stdout.split()[0]
@@ -2291,7 +2329,7 @@ class GateTests(unittest.TestCase):
             summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("**Result: CHANGED**", summary)
             self.assertNotIn("| FAILED |", summary)
-            self.assertIn(f"| NEW | {GOOD_SOURCE['id']} | https://example.test/cp-cps.md | 200 | {len(body)} |", summary)
+            self.assertIn(f"| ADDED | {GOOD_SOURCE['id']} | https://example.test/cp-cps.md | 200 | {len(body)} |", summary)
             self.assertIn(f"| tagged | {commit[:12]} | {tag} |", summary)
             tags = git(repository, "ls-remote", "--tags", str(remote))
             self.assertIn(f"{commit}\trefs/tags/{tag}\n", tags.stdout)
@@ -2335,7 +2373,8 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(1, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("**Result: FAILED**", summary)
-            self.assertNotIn("| NEW |", summary)
+            self.assertNotIn("| ADDED |", summary)
+            self.assertNotIn("| UPDATED |", summary)
             self.assertIn("| FAILED |", summary)
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
             self.assertNotEqual("", branch.stdout)
@@ -2416,7 +2455,7 @@ class GateTests(unittest.TestCase):
             ):
                 self.assertEqual(1, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
-            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 1 retagged, 1 failed", summary)
+            self.assertIn("**Result: FAILED** - 0 added, 0 updated, 0 skipped, 1 retagged, 1 failed", summary)
             self.assertIn("| FAILED | first |", summary)
             self.assertIn("| RETAGGED | second |", summary)
             self.assertNotIn("Run aborted:", summary)
@@ -2484,7 +2523,7 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(1, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
             escaped_error = r"tag\|name\\bad"
-            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 retagged, 0 failed", summary)
+            self.assertIn("**Result: FAILED** - 0 added, 0 updated, 0 skipped, 0 retagged, 0 failed", summary)
             self.assertIn(f"Run aborted: {escaped_error}", summary)
             self.assertIn(f"Run aborted: {escaped_error}", stdout.getvalue())
 
@@ -2513,7 +2552,7 @@ class GateTests(unittest.TestCase):
             ):
                 self.assertEqual(1, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
-            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 retagged, 0 failed", summary)
+            self.assertIn("**Result: FAILED** - 0 added, 0 updated, 0 skipped, 0 retagged, 0 failed", summary)
             self.assertIn("Run aborted: remote lookup failed", summary)
 
     def test_keyboard_interrupt_during_remote_base_propagates_after_failed_summary(self) -> None:
@@ -2542,7 +2581,7 @@ class GateTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     mirror.main()
             summary = summary_path.read_text(encoding="utf-8")
-            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 retagged, 0 failed", summary)
+            self.assertIn("**Result: FAILED** - 0 added, 0 updated, 0 skipped, 0 retagged, 0 failed", summary)
             self.assertIn("Run aborted: KeyboardInterrupt", summary)
 
     def test_keyboard_interrupt_propagates_after_failed_summary(self) -> None:
@@ -2571,7 +2610,7 @@ class GateTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     mirror.main()
             summary = summary_path.read_text(encoding="utf-8")
-            self.assertIn("**Result: FAILED** - 0 new, 0 skipped, 0 retagged, 0 failed", summary)
+            self.assertIn("**Result: FAILED** - 0 added, 0 updated, 0 skipped, 0 retagged, 0 failed", summary)
             self.assertIn("Run aborted: KeyboardInterrupt", summary)
 
     def test_partial_failure_is_reported_after_other_entries_are_processed(self) -> None:
@@ -2659,11 +2698,67 @@ class GateTests(unittest.TestCase):
             self.assertIn("BASE_URL is required", summary_path.read_text(encoding="utf-8"))
 
 
+class OutcomeRunTests(unittest.TestCase):
+    """ADDED and UPDATED outcomes as produced by mirror.main()."""
+
+    def test_existing_different_file_reports_updated(self) -> None:
+        body = b"updated content\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            add_bot_source_commit(repository, body=b"old content\n")
+            seed_remote_branch(repository, remote)
+            code, stdout, _stderr, summary = run_main(
+                root,
+                repository,
+                manifest_for_sources([GOOD_SOURCE]),
+                lambda source, **_kwargs: FetchResult("200", body),
+            )
+            self.assertEqual(0, code)
+            self.assertIn("**Result: CHANGED** - 0 added, 1 updated, 0 skipped, 0 retagged, 0 failed", summary)
+            self.assertIn(f"| UPDATED | {GOOD_SOURCE['id']} |", summary)
+            self.assertNotIn("| ADDED |", summary)
+            self.assertIn("**Result: CHANGED**", stdout)
+
+    def test_mixed_run_reports_added_and_updated(self) -> None:
+        bodies = {"one": b"new one\n", "two": b"new two\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            old_source = {"id": "one", "url": f"{BASE_URL}/one.md", "dest": "cp-cps/one.md"}
+            add_bot_source_commit(repository, old_source, b"old one\n")
+            seed_remote_branch(repository, remote)
+            manifest = mirror.Manifest(
+                "ats",
+                tuple(
+                    mirror.ManifestEntry(name, "2.7", "2026-01-15", None, f"/{name}.md", None)
+                    for name in bodies
+                ),
+                (),
+                tuple(
+                    Source(name, f"{BASE_URL}/{name}.md", f"cp-cps/{name}.md")
+                    for name in bodies
+                ),
+            )
+            code, stdout, _stderr, summary = run_main(
+                root,
+                repository,
+                manifest,
+                lambda source, **_kwargs: FetchResult("200", bodies[source.id]),
+            )
+            self.assertEqual(0, code)
+            expected = "**Result: CHANGED** - 1 added, 1 updated, 0 skipped, 0 retagged, 0 failed"
+            self.assertIn(expected, summary)
+            self.assertIn(expected, stdout)
+            self.assertIn("| UPDATED | one |", summary)
+            self.assertIn("| ADDED | two |", summary)
+
+
 class SummaryRenderingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.rows = [
             SummaryRow(
-                "NEW",
+                "ADDED",
                 "new-source",
                 "https://example.test/new|source.md",
                 "200",
@@ -2737,13 +2832,13 @@ class SummaryRenderingTests(unittest.TestCase):
     def test_summary_has_outcome_identifiers_and_escaped_cells(self) -> None:
         summary = render_summary(self.rows, "origin", "mirror-dev")
         self.assertIn("### ATS mirror -> `mirror-dev` on `origin`", summary)
-        self.assertIn("**Result: FAILED** - 1 new, 1 skipped, 0 retagged, 1 failed", summary)
+        self.assertIn("**Result: FAILED** - 1 added, 0 updated, 1 skipped, 0 retagged, 1 failed", summary)
         self.assertIn(
             "| outcome | id | url | status | bytes | sha256 | action | commit | tag |",
             summary,
         )
         self.assertIn(
-            r"| NEW | new-source | https://example.test/new\|source.md | 200 | 25 | `newhash` | tagged | 0123456789ab | dev/new-source/0123456789ab |",
+            r"| ADDED | new-source | https://example.test/new\|source.md | 200 | 25 | `newhash` | tagged | 0123456789ab | dev/new-source/0123456789ab |",
             summary,
         )
         self.assertIn(
@@ -2759,7 +2854,7 @@ class SummaryRenderingTests(unittest.TestCase):
 
     def test_summary_replaces_control_characters_in_cells(self) -> None:
         row = SummaryRow(
-            "NEW",
+            "ADDED",
             "line\nbreak\t\x1b",
             "https://example.test/a\r\nb",
             "2\n00",
@@ -2770,18 +2865,18 @@ class SummaryRenderingTests(unittest.TestCase):
             "tag",
         )
         summary = render_summary([row], "origin", "mirror-dev")
-        self.assertIn("| NEW | line break   | https://example.test/a  b | 2 00 | 1 2 |", summary)
+        self.assertIn("| ADDED | line break   | https://example.test/a  b | 2 00 | 1 2 |", summary)
         self.assertNotIn("\x00", summary)
         self.assertNotIn("\x1b", summary)
         self.assertNotIn("\t", summary)
 
     def test_headline_reports_changed_and_no_change(self) -> None:
         self.assertEqual(
-            "**Result: CHANGED** - 1 new, 0 skipped, 0 retagged, 0 failed",
+            "**Result: CHANGED** - 1 added, 0 updated, 0 skipped, 0 retagged, 0 failed",
             run_headline([self.rows[0]]),
         )
         self.assertEqual(
-            "**Result: NO CHANGE** - 0 new, 1 skipped, 0 retagged, 0 failed",
+            "**Result: NO CHANGE** - 0 added, 0 updated, 1 skipped, 0 retagged, 0 failed",
             run_headline([self.rows[1]]),
         )
 
@@ -2803,7 +2898,7 @@ class SummaryRenderingTests(unittest.TestCase):
         ):
             write_summary([self.rows[0]], "origin", "mirror-dev")
         self.assertEqual(
-            "**Result: CHANGED** - 1 new, 0 skipped, 0 retagged, 0 failed\n"
+            "**Result: CHANGED** - 1 added, 0 updated, 0 skipped, 0 retagged, 0 failed\n"
             "archive.json: NOT EVALUATED\n",
             stdout.getvalue(),
         )
