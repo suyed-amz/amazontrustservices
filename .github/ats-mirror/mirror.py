@@ -32,8 +32,8 @@ MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-# TODO(prod): Allow main for production, remove the mirror-* restriction, and forbid the workflow-hosting branch during development.
 TARGET_BRANCH_PATTERN = re.compile(r"^mirror-[A-Za-z0-9._/-]+$")
+WORKFLOW_HOSTING_BRANCH = "mirror-skeleton"
 ALLOWED_DESTINATION_TOP_LEVELS = frozenset({"cp-cps"})
 ENTITY_BY_HOST = {
     "www.amazontrust.com": "ats",
@@ -329,7 +329,7 @@ def sanitize_text(value: str) -> str:
 
 
 def wrap_commit_line(line: str) -> str:
-    if line.startswith(("Source: ", "SHA-256: ", "Version: ", "Effective date: ")):
+    if line.startswith(("Source: ", "SHA-256: ", "Version: ", "Effective-Date: ")):
         return line
     return textwrap.fill(line, width=72, break_long_words=False, break_on_hyphens=False)
 
@@ -353,6 +353,7 @@ def mirror_commit_message(
     *,
     archive_updated: bool,
     archive_row_count: int,
+    archive_failed_entries: int = 0,
 ) -> str:
     if source.version is None or source.effective_date is None:
         return legacy_commit_subject(source, fetched_hash)
@@ -360,11 +361,15 @@ def mirror_commit_message(
         f"Mirror version {sanitize_text(source.version)} of {sanitize_text(source.id)}, "
         f"effective {sanitize_text(source.effective_date)}, from the authoritative website copy."
     )
-    archive_state = (
-        f"archive.json updated ({archive_row_count} rows)"
-        if archive_updated
-        else "archive.json unchanged"
-    )
+    if archive_updated:
+        archive_state = f"archive.json updated ({archive_row_count} rows)"
+    elif archive_failed_entries:
+        archive_state = (
+            f"archive.json not updated ({failed_entries_text(archive_failed_entries)} "
+            "this run)"
+        )
+    else:
+        archive_state = "archive.json unchanged"
     lines = [
         mirror_commit_subject(source, fetched_hash),
         "",
@@ -375,9 +380,13 @@ def mirror_commit_message(
         wrap_commit_line(f"Archive index: {archive_state}"),
         "",
         wrap_commit_line(f"Version: {sanitize_text(source.version)}"),
-        wrap_commit_line(f"Effective date: {sanitize_text(source.effective_date)}"),
+        wrap_commit_line(f"Effective-Date: {sanitize_text(source.effective_date)}"),
     ]
     return "\n".join(lines)
+
+
+def failed_entries_text(count: int) -> str:
+    return f"{count} {'entry' if count == 1 else 'entries'} failed"
 
 
 def blob_sha256_or_none(worktree: Path, ref: str, dest: str) -> str | None:
@@ -396,32 +405,43 @@ def archive_summary_line(
     commit: str | None = None,
     pushed: bool = False,
     run_failed: bool = False,
+    failed_entries: int = 0,
+    archive_only: bool = False,
+    failed_after_push: int = 0,
 ) -> str:
     """Describe archive.json once the target branch's copy has been read.
 
-    Before the sources are processed only UNCHANGED or NOT EVALUATED can be
-    known. UPDATED requires a verified push of the commit that changed it.
+    failed_entries counts entries that failed before any commit was staged;
+    failed_after_push counts entries that failed once the branch, possibly
+    carrying archive.json, was already pushed.
     """
 
     if rendered_hash is None:
         return "archive.json: NOT EVALUATED"
+    if failed_entries and commit is None:
+        return f"archive.json: NOT UPDATED - {failed_entries_text(failed_entries)} this run"
     state = f"{rows} rows, sha256 {rendered_hash[:12]}"
     if rendered_hash == target_hash:
         return f"archive.json: UNCHANGED - {state}"
     if commit is not None:
         if pushed:
-            return f"archive.json: UPDATED - {state} - in commit {commit[:12]}"
+            suffix = f"archive-only commit {commit[:12]}" if archive_only else f"in commit {commit[:12]}"
+            if failed_after_push:
+                suffix += f" ({failed_entries_text(failed_after_push)} after push)"
+            return f"archive.json: UPDATED - {state} - {suffix}"
         return (
             f"archive.json: NOT PUSHED - {state} - committed locally in "
             f"{commit[:12]}, push not verified"
         )
     if not processed:
         return "archive.json: NOT EVALUATED"
-    reason = "no Markdown was mirrored" if run_failed else "no Markdown changed"
-    return (
-        f"archive.json: PENDING - archive section changed but {reason}; "
-        "archive-only commits are not supported yet"
-    )
+    if run_failed:
+        return (
+            f"archive.json: PENDING - archive section changed but Markdown mirroring "
+            "failed; archive-only commit withheld"
+        )
+    # A successful run with a changed archive always has an archive commit.
+    raise RuntimeError("changed archive.json has no commit after a successful run")
 
 
 def first_archive_commit(worktree: Path, base: str) -> str | None:
@@ -462,9 +482,218 @@ def git_failure_reason(result: subprocess.CompletedProcess[bytes]) -> str:
     return stderr or f"git exited with status {result.returncode}"
 
 
-def tag_name(source_id: str, commit: str) -> str:
-    # TODO(prod): Use the manifest's CP/CPS version in the tag format.
-    return f"dev/{source_id}/{commit[:12]}"
+def tag_name(source_id: str, version: str) -> str:
+    return f"{sanitize_text(source_id)}/v{sanitize_text(version)}"
+
+
+def tag_message(source: Source, fetched_hash: str) -> str:
+    if source.version is None or source.effective_date is None:
+        raise ValueError(f"{source.id}: version and effective date are required for a tag")
+    return "\n".join(
+        [
+            f"{sanitize_text(source.id)} v{sanitize_text(source.version)}, effective {sanitize_text(source.effective_date)}",
+            "",
+            f"SHA-256: {fetched_hash}",
+            f"Source: {sanitize_text(source.url)}",
+        ]
+    )
+
+
+class TagCheckError(RuntimeError):
+    """The remote version tag could not be inspected."""
+
+
+class TagCollisionError(RuntimeError):
+    """The remote version tag points to different destination bytes."""
+
+
+class TagCreateError(RuntimeError):
+    """The local annotated tag could not be created."""
+
+
+class TagPushError(RuntimeError):
+    """The annotated tag could not be pushed."""
+
+
+TAG_ERROR_STATUS = (
+    (TagCheckError, "tag-check-error", "tag-check"),
+    (TagCollisionError, "tag-collision", "tag-check"),
+    (TagCreateError, "tag-create-error", "tag-create"),
+    (TagPushError, "tag-push-error", "tag-push"),
+)
+
+
+def tag_error_status(error: BaseException) -> tuple[str, str]:
+    """Return the summary status and action for a tag failure."""
+
+    for error_type, status, action in TAG_ERROR_STATUS:
+        if isinstance(error, error_type):
+            return status, action
+    return "tag-error", "tag"
+
+
+def remote_tag_commit(repo: Path, remote: str, tag: str) -> str | None:
+    """Fetch a remote tag explicitly and return its peeled commit, if present."""
+
+    tag_ref = f"refs/tags/{tag}"
+    result = run_git(
+        repo,
+        ["ls-remote", "--exit-code", "--tags", remote, tag_ref],
+        check=False,
+    )
+    if result.returncode == 2:
+        return None
+    if result.returncode != 0:
+        raise TagCheckError(f"could not inspect remote tag {tag}: {git_failure_reason(result)}")
+    fetched = run_git(repo, ["fetch", "--no-tags", remote, tag_ref], check=False)
+    if fetched.returncode != 0:
+        raise TagCheckError(f"could not fetch remote tag {tag}: {git_failure_reason(fetched)}")
+    peeled = run_git(repo, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"], check=False)
+    commit = peeled.stdout.decode().strip() if peeled.returncode == 0 else ""
+    if not commit:
+        raise TagCheckError(f"remote tag {tag} did not resolve to a commit")
+    return commit
+
+
+def is_ancestor(repo: Path, commit: str, tip: str) -> bool:
+    result = run_git(repo, ["merge-base", "--is-ancestor", commit, tip], check=False)
+    if result.returncode in (0, 1):
+        return result.returncode == 0
+    raise TagCheckError(
+        f"could not compare tagged commit {commit} with {tip}: {git_failure_reason(result)}"
+    )
+
+
+def matching_tag_commit(
+    repo: Path,
+    worktree: Path,
+    remote: str,
+    tag: str,
+    destination: str,
+    fetched_hash: str,
+) -> str | None:
+    """Return the remote tag's commit, refusing a tag with other bytes."""
+
+    tagged_commit = remote_tag_commit(repo, remote, tag)
+    if tagged_commit is None:
+        return None
+    tagged_hash = blob_sha256_or_none(worktree, tagged_commit, destination)
+    if tagged_hash != fetched_hash:
+        raise TagCollisionError(
+            f"tag collision for {tag}: tagged commit {tagged_commit} has "
+            f"{destination} sha256 {tagged_hash or 'missing'}, expected {fetched_hash}"
+        )
+    return tagged_commit
+
+
+def existing_tag_action(
+    repo: Path,
+    worktree: Path,
+    remote: str,
+    tag: str,
+    destination: str,
+    fetched_hash: str,
+    tip: str,
+) -> str | None:
+    """Return None when the tag is absent, else the action for an existing tag.
+
+    Version tags are repository-wide, so a matching tag may sit on a commit
+    that the target branch does not contain.
+    """
+
+    tagged_commit = matching_tag_commit(repo, worktree, remote, tag, destination, fetched_hash)
+    if tagged_commit is None:
+        return None
+    if is_ancestor(worktree, tagged_commit, tip):
+        return "skipped"
+    log(
+        f"WARNING: tag {tag} already exists with matching bytes on {tagged_commit}, "
+        f"which is not on the target branch; {tip} is not tagged"
+    )
+    return f"tag-elsewhere {tagged_commit[:12]}"
+
+
+def create_and_push_tag(
+    worktree: Path, remote: str, tag: str, commit: str, message: str
+) -> None:
+    """Create the annotated tag and push it; the remote check is the authority.
+
+    The local tag is forced because a reused clone may still hold a tag from a
+    run whose tag push failed.
+    """
+
+    created = run_git(
+        worktree,
+        [
+            "-c",
+            f"user.name={BOT_NAME}",
+            "-c",
+            f"user.email={BOT_EMAIL}",
+            "-c",
+            "tag.gpgSign=false",
+            "tag",
+            "-a",
+            "-f",
+            tag,
+            commit,
+            "-m",
+            message,
+        ],
+        check=False,
+    )
+    if created.returncode != 0:
+        raise TagCreateError(f"could not create local tag {tag}: {git_failure_reason(created)}")
+    pushed = run_git(worktree, ["push", remote, f"refs/tags/{tag}"], check=False)
+    if pushed.returncode != 0:
+        raise TagPushError(f"could not push tag {tag}: {git_failure_reason(pushed)}")
+
+
+def archive_commit_message(archive_hash: str, row_count: int, manifest_url: str) -> str:
+    return "\n".join(
+        [
+            f"mirror: update archive.json (sha256 {archive_hash[:12]})",
+            "",
+            wrap_commit_line(
+                f"Update archive index with {row_count} rows from the authoritative "
+                "website manifest."
+            ),
+            "",
+            f"Source: {sanitize_text(manifest_url)}",
+            f"SHA-256: {archive_hash}",
+        ]
+    )
+
+
+def resolve_target_branch(repo: Path) -> tuple[str, str | None]:
+    """Return the target branch and the branch the run is on, if any."""
+
+    ref_name = os.environ.get("GITHUB_REF_NAME", "")
+    ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+    if ref_name:
+        # A tag run also sets GITHUB_REF_NAME; only a branch is a running branch.
+        running_branch = ref_name if ref_type == "branch" else None
+    else:
+        running_branch = run_git(repo, ["branch", "--show-current"]).stdout.decode().strip() or None
+    target_branch = os.environ.get("TARGET_BRANCH", "")
+    if not target_branch:
+        if os.environ.get("GITHUB_ACTIONS") != "true":
+            die("TARGET_BRANCH is required outside GitHub Actions")
+        if running_branch is None:
+            die(f"running ref {ref_name or 'HEAD'} is not a branch; set a mirror-* target_branch")
+        target_branch = running_branch
+    if ref_name and running_branch is None and target_branch == ref_name:
+        die(f"running ref {ref_name} is not a branch; set a mirror-* target_branch")
+    return target_branch, running_branch
+
+
+def validate_target_branch(repo: Path, target_branch: str, running_branch: str | None) -> None:
+    if not target_branch:
+        die("target branch is required")
+    validate_ref(repo, target_branch, branch=True)
+    if target_branch == WORKFLOW_HOSTING_BRANCH:
+        die(f"target branch {WORKFLOW_HOSTING_BRANCH} is not allowed")
+    if target_branch != running_branch and TARGET_BRANCH_PATTERN.fullmatch(target_branch) is None:
+        die("target branch must be the running branch or match mirror-*")
 
 
 def run_git(repo: Path, args: Sequence[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -639,7 +868,12 @@ def escape_table_cell(value: str) -> str:
     return printable.replace("\\", r"\\").replace("|", r"\|")
 
 
-def run_headline(rows: Iterable[SummaryRow], *, aborted: bool = False) -> str:
+def run_headline(
+    rows: Iterable[SummaryRow],
+    *,
+    aborted: bool = False,
+    archive_changed: bool = False,
+) -> str:
     rows = list(rows)
     added_count = sum(row.outcome == "ADDED" for row in rows)
     updated_count = sum(row.outcome == "UPDATED" for row in rows)
@@ -648,7 +882,7 @@ def run_headline(rows: Iterable[SummaryRow], *, aborted: bool = False) -> str:
     failed_count = sum(row.outcome == "FAILED" for row in rows)
     if aborted or failed_count:
         result = "FAILED"
-    elif added_count + updated_count:
+    elif added_count + updated_count or archive_changed:
         result = "CHANGED"
     elif retagged_count:
         result = "RETAGGED"
@@ -667,12 +901,13 @@ def render_summary(
     *,
     aborted_error: str | None = None,
     archive_summary: str = "archive.json: NOT EVALUATED",
+    archive_changed: bool = False,
 ) -> str:
     rows = list(rows)
     lines = [
         f"### ATS mirror -> `{target_branch}` on `{remote}`",
         "",
-        run_headline(rows, aborted=aborted_error is not None),
+        run_headline(rows, aborted=aborted_error is not None, archive_changed=archive_changed),
     ]
     if aborted_error is not None:
         lines.extend(["", f"Run aborted: {escape_table_cell(aborted_error)}"])
@@ -707,14 +942,20 @@ def write_summary(
     *,
     aborted_error: str | None = None,
     archive_summary: str = "archive.json: NOT EVALUATED",
+    archive_changed: bool = False,
 ) -> None:
-    headline = run_headline(rows, aborted=aborted_error is not None)
+    headline = run_headline(
+        rows,
+        aborted=aborted_error is not None,
+        archive_changed=archive_changed,
+    )
     summary = render_summary(
         rows,
         remote,
         target_branch,
         aborted_error=aborted_error,
         archive_summary=archive_summary,
+        archive_changed=archive_changed,
     )
     print(headline)
     if aborted_error is not None:
@@ -755,7 +996,7 @@ def push_and_verify(
     remote: str,
     target_branch: str,
     head_sha: str,
-    changed: list[tuple[Source, str, str]],
+    changed: list[tuple[Source, str, str, bool]],
     archive_hash: str | None = None,
 ) -> None:
     run_git(worktree, ["push", remote, f"{head_sha}:refs/heads/{target_branch}"])
@@ -800,8 +1041,12 @@ def process_sources(
         archive_hash is not None
         and blob_sha256_or_none(worktree, "HEAD", ARCHIVE_DEST) != archive_hash
     )
-    # TODO(prod): Decide whether one failed entry should block or partially publish a multi-entry manifest.
     failed = False
+    first_row = len(rows)
+    # Every entry is fetched and checked before any commit. Successful
+    # Markdown entries are committed even when another entry fails, but
+    # archive.json is then left out of every commit in this run.
+    pending: list[tuple[Source, bytes, str, bool, SummaryRow]] = []
     for source in sources:
         result = fetch_source(source, allowed_origin=allowed_origin)
         if result.body is None:
@@ -832,7 +1077,6 @@ def process_sources(
             )
             failed = True
             continue
-        destination = worktree / source.dest
         validate_worktree_destination(worktree, source.dest)
         destination_existed = (
             blob_sha256_or_none(worktree, "HEAD", source.dest) is not None
@@ -902,31 +1146,104 @@ def process_sources(
                     if source.version is not None:
                         expected_subjects.add(mirror_commit_subject(source, fetched_hash))
                     if author == BOT_EMAIL and committer == BOT_EMAIL and subject in expected_subjects:
-                        tag = tag_name(source.id, last_commit)
-                        tag_result = run_git(
-                            worktree,
-                            ["ls-remote", "--exit-code", "--tags", remote, f"refs/tags/{tag}"],
-                            check=False,
-                        )
-                        if tag_result.returncode == 0:
-                            pass
-                        elif tag_result.returncode == 2:
-                            retags.append(RetagCandidate(source, last_commit, tag, row))
-                        else:
+                        if source.version is None:
                             row.outcome = "FAILED"
-                            row.status = "tag-check-error"
-                            row.action = "tag-check"
+                            row.status = "tag-recovery-error"
+                            row.action = "tag-recovery"
                             row.commit = "-"
                             row.tag = "-"
                             failed = True
-                            error = tag_result.stderr.decode(errors="replace").strip()
-                            log(f"FAIL {source.id}: could not inspect tag {tag}: {error}")
+                            log(f"FAIL {source.id}: version is missing for tag recovery")
+                            continue
+                        tag = tag_name(source.id, source.version)
+                        try:
+                            tag_action = existing_tag_action(
+                                repo,
+                                worktree,
+                                remote,
+                                tag,
+                                source.dest,
+                                fetched_hash,
+                                base_commit,
+                            )
+                        except RuntimeError as error:
+                            row.outcome = "FAILED"
+                            row.status, row.action = tag_error_status(error)
+                            row.commit = "-"
+                            row.tag = "-"
+                            failed = True
+                            log(f"FAIL {source.id}: {error}")
+                            continue
+                        if tag_action is None:
+                            retags.append(RetagCandidate(source, last_commit, tag, row))
+                        else:
+                            row.action = tag_action
             continue
 
+        if archive_content is not None:
+            validate_worktree_destination(worktree, ARCHIVE_DEST)
+        if source.version is None:
+            rows.append(
+                SummaryRow(
+                    "FAILED", source.id, source.url, "missing-version", bytes_count,
+                    fetched_hash, "failed", "-", "-",
+                )
+            )
+            failed = True
+            log(f"FAIL {source.id}: version is required for a version tag")
+            continue
+        tag = tag_name(source.id, source.version)
+        try:
+            matching_tag_commit(
+                repo,
+                worktree,
+                remote,
+                tag,
+                source.dest,
+                fetched_hash,
+            )
+        except RuntimeError as error:
+            status, action = tag_error_status(error)
+            rows.append(
+                SummaryRow(
+                    "FAILED", source.id, source.url, status, bytes_count,
+                    fetched_hash, action, "-", "-",
+                )
+            )
+            failed = True
+            log(f"FAIL {source.id}: {error}")
+            continue
+
+        row = SummaryRow(
+            "FAILED",
+            source.id,
+            source.url,
+            result.status,
+            bytes_count,
+            fetched_hash,
+            "not-committed",
+            "-",
+            "-",
+        )
+        rows.append(row)
+        pending.append((source, body, fetched_hash, destination_existed, row))
+
+    failed_entries = sum(
+        row.outcome == "FAILED" and row.action != "not-committed"
+        for row in rows[first_row:]
+    )
+    stage_archive = archive_content is not None and failed_entries == 0
+    if archive_needs_update and failed_entries:
+        log(
+            f"SKIP archive.json: not updated because "
+            f"{failed_entries_text(failed_entries)} this run"
+        )
+    for source, body, fetched_hash, destination_existed, row in pending:
+        destination = worktree / source.dest
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(body)
         paths_to_stage = [source.dest]
-        if archive_content is not None:
+        if stage_archive:
             validate_worktree_destination(worktree, ARCHIVE_DEST)
             (worktree / ARCHIVE_DEST).write_bytes(archive_content)
             paths_to_stage.append(ARCHIVE_DEST)
@@ -935,8 +1252,9 @@ def process_sources(
         commit_message = mirror_commit_message(
             source,
             fetched_hash,
-            archive_updated=archive_needs_update,
+            archive_updated=archive_needs_update and stage_archive,
             archive_row_count=archive_row_count_value,
+            archive_failed_entries=failed_entries if archive_needs_update else 0,
         )
         run_git(
             worktree,
@@ -959,7 +1277,7 @@ def process_sources(
                 f"{source.id}: committed blob sha256 {committed_hash} != fetched "
                 f"{fetched_hash}; nothing pushed"
             )
-        if archive_content is not None:
+        if stage_archive:
             committed_archive_hash = sha256_blob(worktree, "HEAD", ARCHIVE_DEST)
             expected_archive_hash = sha256_bytes(archive_content)
             if committed_archive_hash != expected_archive_hash:
@@ -967,45 +1285,71 @@ def process_sources(
                     f"{source.id}: committed archive.json sha256 {committed_archive_hash} != "
                     f"{expected_archive_hash}; nothing pushed"
                 )
+            archive_needs_update = False
         commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
-        validate_ref(repo, f"refs/tags/{tag_name(source.id, commit)}")
-        archive_needs_update = False
+        validate_ref(repo, f"refs/tags/{tag_name(source.id, source.version)}")
         log(f"COMMIT {source.id}: {source.dest} at {commit} (sha256 {fetched_hash})")
-        rows.append(
-            SummaryRow(
-                "FAILED",
-                source.id,
-                source.url,
-                result.status,
-                bytes_count,
-                fetched_hash,
-                "committed",
-                "-",
-                "-",
-            )
-        )
+        row.action = "committed"
         changed.append((source, fetched_hash, commit, destination_existed))
     return changed, retags, failed
+
+
+def commit_archive_only(
+    repo: Path,
+    worktree: Path,
+    archive_content: bytes,
+    row_count: int,
+    manifest_url: str,
+) -> str:
+    archive_hash = sha256_bytes(archive_content)
+    validate_worktree_destination(worktree, ARCHIVE_DEST)
+    (worktree / ARCHIVE_DEST).write_bytes(archive_content)
+    run_git(worktree, ["add", "--", ARCHIVE_DEST])
+    run_git(
+        worktree,
+        [
+            "-c",
+            f"user.name={BOT_NAME}",
+            "-c",
+            f"user.email={BOT_EMAIL}",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-m",
+            archive_commit_message(archive_hash, row_count, manifest_url),
+        ],
+    )
+    committed_hash = sha256_blob(worktree, "HEAD", ARCHIVE_DEST)
+    if committed_hash != archive_hash:
+        die(
+            f"archive-only commit sha256 {committed_hash} != {archive_hash}; "
+            "nothing pushed"
+        )
+    commit = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
+    log(f"COMMIT archive.json at {commit} (sha256 {archive_hash})")
+    return commit
 
 
 def run() -> int:
     require_git()
     remote = os.environ.get("REMOTE", "origin")
-    target_branch = os.environ.get("TARGET_BRANCH", "mirror-dev")
     repository = repo_root()
+    target_branch = os.environ.get("TARGET_BRANCH", "")
     rows: list[SummaryRow] = []
     archive_content: bytes | None = None
     archive_summary = "archive.json: NOT EVALUATED"
     allowed_origin: tuple[str, str, int] | None = None
+    manifest_url: str | None = None
 
     try:
-        if TARGET_BRANCH_PATTERN.fullmatch(target_branch) is None:
-            die("target branch must match mirror-*")
-        validate_ref(repository, target_branch, branch=True)
+        target_branch, running_branch = resolve_target_branch(repository)
+        validate_target_branch(repository, target_branch, running_branch)
         run_git(repository, ["remote", "get-url", remote])
         base_url = os.environ.get("BASE_URL")
         if not base_url:
             die("BASE_URL is required")
+        manifest_url = join_website_path(base_url, MANIFEST_PATH)
         entity = entity_for_base_url(base_url)
         allowed_origin = url_origin(base_url)
         manifest = fetch_manifest(base_url, entity)
@@ -1014,7 +1358,9 @@ def run() -> int:
         if not manifest.live_entries:
             log(f"NO CHANGE: no live entries found for entity {manifest.entity}")
         for source in sources:
-            validate_ref(repository, f"refs/tags/{tag_name(source.id, '0' * 40)}")
+            if source.version is None:
+                die(f"{source.id}: version is required for a version tag")
+            validate_ref(repository, f"refs/tags/{tag_name(source.id, source.version)}")
         base, target_branch_exists = remote_base(repository, remote, target_branch)
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
         aborted_error = error_message(error)
@@ -1061,6 +1407,12 @@ def run() -> int:
         processed = False
         pushed = False
         failed = False
+        entry_failures = 0
+        failed_after_push = 0
+        pushed_archive_commit: str | None = None
+        archive_only = False
+        archive_was_changed = False
+        archive_commit: str | None = None
         result = 0
         try:
             run_git(repository, ["worktree", "add", "--detach", str(worktree), base])
@@ -1082,7 +1434,44 @@ def run() -> int:
                 allowed_origin=allowed_origin,
             )
             processed = True
-            if changed:
+            entry_failures = sum(
+                row.outcome == "FAILED" and row.action != "committed" for row in rows
+            )
+            archive_was_changed = rendered_archive_hash not in (None, target_archive_hash)
+            if archive_was_changed and not changed and not failed:
+                if manifest_url is None or archive_content is None:
+                    die("archive-only commit is missing manifest data")
+                archive_commit = commit_archive_only(
+                    repository,
+                    worktree,
+                    archive_content,
+                    len(manifest.archive_entries),
+                    manifest_url,
+                )
+                archive_only = True
+
+            def note_failure_after_push(entry_id: str, status: str) -> None:
+                # Every tag check runs before any commit is staged, so only a
+                # tag created on the remote after that check, or a tag create
+                # or push failure, can fail an entry once archive.json is
+                # pushed. A pushed commit is never rolled back.
+                nonlocal failed_after_push
+                if not pushed:
+                    return
+                failed_after_push += 1
+                if pushed_archive_commit is None:
+                    return
+                reason = (
+                    "a conflicting tag appeared"
+                    if status == "tag-collision"
+                    else f"it failed with {status}"
+                )
+                log(
+                    f"WARNING: archive.json was already pushed in commit "
+                    f"{pushed_archive_commit[:12]} before {reason} for {entry_id}"
+                )
+
+            if changed or archive_commit is not None:
                 head_sha = run_git(worktree, ["rev-parse", "HEAD"]).stdout.decode().strip()
                 push_and_verify(
                     worktree,
@@ -1090,38 +1479,83 @@ def run() -> int:
                     target_branch,
                     head_sha,
                     changed,
-                    rendered_archive_hash,
+                    rendered_archive_hash if entry_failures == 0 else None,
                 )
                 pushed = True
-                for source, _fetched_hash, commit, destination_existed in changed:
-                    tag = tag_name(source.id, commit)
-                    run_git(worktree, ["push", remote, f"{commit}:refs/tags/{tag}"])
-                    for row in rows:
-                        if row.id == source.id and row.action == "committed":
-                            row.outcome = "UPDATED" if destination_existed else "ADDED"
-                            row.commit = commit[:12]
-                            row.tag = tag
-                            row.action = "tagged"
-                            break
-                    log(f"TAG {tag} -> {commit}")
+                if archive_was_changed and entry_failures == 0:
+                    try:
+                        pushed_archive_commit = archive_commit or first_archive_commit(
+                            worktree, base
+                        )
+                    except Exception as error:
+                        log(
+                            "WARNING: could not determine the pushed archive commit: "
+                            f"{error_message(error)}"
+                        )
+                for source, fetched_hash, commit, destination_existed in changed:
+                    row = next(
+                        row for row in rows if row.id == source.id and row.action == "committed"
+                    )
+                    row.outcome = "UPDATED" if destination_existed else "ADDED"
+                    row.commit = commit[:12]
+                    try:
+                        if source.version is None:
+                            die(f"{source.id}: version is required for a version tag")
+                        tag = tag_name(source.id, source.version)
+                        tag_action = existing_tag_action(
+                            repository,
+                            worktree,
+                            remote,
+                            tag,
+                            source.dest,
+                            fetched_hash,
+                            commit,
+                        )
+                        if tag_action is None:
+                            create_and_push_tag(
+                                worktree, remote, tag, commit, tag_message(source, fetched_hash)
+                            )
+                            tag_action = "tagged"
+                            log(f"TAG {tag} -> {commit}")
+                        elif tag_action == "skipped":
+                            log(f"SKIP TAG {tag}: remote tag already has matching bytes")
+                    except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
+                        row.outcome = "FAILED"
+                        row.status, row.action = tag_error_status(error)
+                        row.tag = "-"
+                        failed = True
+                        log(f"FAIL {source.id}: {error_message(error)}")
+                        note_failure_after_push(source.id, row.status)
+                        continue
+                    row.tag = tag if tag_action == "tagged" else "-"
+                    row.action = tag_action
             for candidate in retags:
                 try:
-                    run_git(worktree, ["push", remote, f"{candidate.commit}:refs/tags/{candidate.tag}"])
+                    create_and_push_tag(
+                        worktree,
+                        remote,
+                        candidate.tag,
+                        candidate.commit,
+                        tag_message(
+                            candidate.source,
+                            sha256_blob(worktree, candidate.commit, candidate.source.dest),
+                        ),
+                    )
                 except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
                     candidate.row.outcome = "FAILED"
-                    candidate.row.status = "tag-push-error"
-                    candidate.row.action = "tag-push"
+                    candidate.row.status, candidate.row.action = tag_error_status(error)
                     candidate.row.commit = "-"
                     candidate.row.tag = "-"
                     failed = True
-                    log(f"FAIL {candidate.source.id}: could not push tag {candidate.tag}: {error_message(error)}")
+                    log(f"FAIL {candidate.source.id}: {error_message(error)}")
+                    note_failure_after_push(candidate.source.id, candidate.row.status)
                     continue
                 candidate.row.outcome = "RETAGGED"
                 candidate.row.commit = candidate.commit[:12]
                 candidate.row.tag = candidate.tag
                 candidate.row.action = "retagged"
                 log(f"RETAG {candidate.tag} -> {candidate.commit}")
-            if not changed and not retags:
+            if not changed and not retags and archive_commit is None:
                 log("no changes; nothing pushed")
             if failed:
                 log("ERROR: one or more entries failed; see summary")
@@ -1138,17 +1572,20 @@ def run() -> int:
         finally:
             try:
                 if target_archive_read:
-                    archive_commit = None
-                    if rendered_archive_hash not in (None, target_archive_hash):
-                        archive_commit = first_archive_commit(worktree, base)
+                    summary_commit = archive_commit
+                    if summary_commit is None and archive_was_changed:
+                        summary_commit = first_archive_commit(worktree, base)
                     archive_summary = archive_summary_line(
                         rendered_archive_hash,
                         target_archive_hash,
                         len(manifest.archive_entries),
                         processed=processed,
-                        commit=archive_commit,
+                        commit=summary_commit,
                         pushed=pushed,
                         run_failed=failed or aborted_error is not None,
+                        failed_entries=entry_failures,
+                        archive_only=archive_only,
+                        failed_after_push=failed_after_push,
                     )
             except Exception as error:
                 archive_summary = (
@@ -1167,6 +1604,7 @@ def run() -> int:
                     target_branch,
                     aborted_error=aborted_error,
                     archive_summary=archive_summary,
+                    archive_changed=archive_was_changed and archive_commit is not None,
                 )
             except Exception as error:
                 summary_failed = True

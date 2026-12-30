@@ -2,7 +2,9 @@
 """Network-free tests for the ATS mirror helpers and gates."""
 
 import contextlib
+import dataclasses
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -42,6 +44,14 @@ GIT_ISOLATION = mock.patch.dict(
     os.environ,
     {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
 )
+# Every main()-level test starts from these values so the outer environment
+# (for example a GitHub Actions runner) cannot change the target branch.
+RUN_ENV_DEFAULTS = {
+    "GITHUB_ACTIONS": "",
+    "GITHUB_REF_NAME": "",
+    "GITHUB_REF_TYPE": "",
+    "TARGET_BRANCH": "",
+}
 
 
 def setUpModule() -> None:
@@ -124,8 +134,8 @@ def manifest_for_sources(
     live_entries = tuple(
         mirror.ManifestEntry(
             source["id"],
-            "1",
-            "2026-01-01",
+            source.get("version", "1"),
+            source.get("effective_date", "2026-01-01"),
             None,
             f"/{source['id']}.md",
             source.get("expected_sha256"),
@@ -142,6 +152,8 @@ def manifest_for_sources(
                 source["url"],
                 source["dest"],
                 source.get("expected_sha256"),
+                source.get("version", "1"),
+                source.get("effective_date", "2026-01-01"),
             )
             for source in sources
         ),
@@ -157,8 +169,8 @@ class SourceValidationTests(unittest.TestCase):
         )
         mirror.validate_source_objects([source])
 
-    def test_tag_name_uses_commit_prefix(self) -> None:
-        self.assertEqual("dev/source/0123456789ab", tag_name("source", "0123456789abcdef"))
+    def test_tag_name_uses_version(self) -> None:
+        self.assertEqual("source/v2.7", tag_name("source", "2.7"))
 
     def test_bad_source_values_are_rejected(self) -> None:
         cases = {
@@ -570,6 +582,106 @@ class ManifestAdapterTests(unittest.TestCase):
         self.assertEqual(mirror.USER_AGENT, redirected.get_header("User-agent"))
 
 
+class StubHttpsServer:
+    """Serve canned HTTP responses through http.client without a network."""
+
+    def __init__(self, routes: dict[tuple[str, str], bytes]) -> None:
+        self.routes = routes
+        self.requests: list[tuple[str, str, str]] = []
+
+    def connection_class(self) -> type:
+        server = self
+
+        class StubSocket:
+            def __init__(self, host: str) -> None:
+                self.host = host
+                self.sent = b""
+
+            def sendall(self, data: bytes) -> None:
+                self.sent += data
+
+            def makefile(self, _mode: str) -> io.BytesIO:
+                head = self.sent.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+                method, path, _version = head[0].split(" ", 2)
+                headers = dict(line.split(": ", 1) for line in head[1:])
+                server.requests.append((self.host, path, headers.get("User-Agent", "")))
+                return io.BytesIO(
+                    server.routes.get(
+                        (self.host, path),
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                    )
+                )
+
+            def close(self) -> None:
+                pass
+
+        class StubHTTPSConnection(http.client.HTTPConnection):
+            default_port = 443
+
+            def __init__(self, host: str, port: int | None = None, **kwargs: object) -> None:
+                super().__init__(host, port, timeout=kwargs.get("timeout", 15))
+
+            def connect(self) -> None:
+                self.sock = StubSocket(self.host)
+
+        return StubHTTPSConnection
+
+
+class FetchRedirectNetworkTests(unittest.TestCase):
+    """Drive fetch_source through urllib and http.client with a stub server."""
+
+    def fetch(self, routes: dict[tuple[str, str], bytes]) -> tuple[FetchResult, StubHttpsServer]:
+        server = StubHttpsServer(routes)
+        with (
+            mock.patch("sys.stderr", new=io.StringIO()),
+            mock.patch("urllib.request.getproxies", return_value={}),
+            mock.patch("http.client.HTTPSConnection", server.connection_class()),
+        ):
+            result = fetch_source(
+                Source("one", "https://example.test/one.md", "cp-cps/one.md"),
+                allowed_origin=("https", "example.test", 443),
+            )
+        return result, server
+
+    def test_redirect_to_other_origin_is_refused(self) -> None:
+        result, server = self.fetch(
+            {
+                ("example.test", "/one.md"): (
+                    b"HTTP/1.1 302 Found\r\nLocation: https://other.test/one.md\r\n"
+                    b"Content-Length: 0\r\n\r\n"
+                ),
+                ("other.test", "/one.md"): (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\n"
+                    b"Content-Length: 6\r\n\r\nother\n"
+                ),
+            }
+        )
+        self.assertEqual(FetchResult("request-error", None), result)
+        self.assertEqual(["example.test"], [host for host, _path, _agent in server.requests])
+
+    def test_same_origin_redirect_is_followed(self) -> None:
+        result, server = self.fetch(
+            {
+                ("example.test", "/one.md"): (
+                    b"HTTP/1.1 301 Moved Permanently\r\nLocation: /moved.md\r\n"
+                    b"Content-Length: 0\r\n\r\n"
+                ),
+                ("example.test", "/moved.md"): (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\n"
+                    b"Content-Length: 6\r\n\r\nmoved\n"
+                ),
+            }
+        )
+        self.assertEqual(FetchResult("200", b"moved\n"), result)
+        self.assertEqual(
+            [
+                ("example.test", "/one.md", mirror.USER_AGENT),
+                ("example.test", "/moved.md", mirror.USER_AGENT),
+            ],
+            server.requests,
+        )
+
+
 class RunValidationTests(unittest.TestCase):
     def test_unknown_base_url_host_aborts_before_fetch_and_writes_summary(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -581,7 +693,7 @@ class RunValidationTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": "https://unknown.example/",
@@ -613,6 +725,10 @@ def run_main(
     base_url: str = BASE_URL,
     manifest_error: Exception | None = None,
     extra_patches: tuple[object, ...] = (),
+    target_branch: str = "mirror-test",
+    running_branch: str | None = None,
+    ref_type: str | None = None,
+    github_actions: bool = False,
 ) -> tuple[int, str, str, str]:
     """Run mirror.main() and return its exit code, stdout, stderr, and summary."""
 
@@ -622,15 +738,20 @@ def run_main(
         if manifest_error is not None
         else mock.patch("mirror.fetch_manifest", return_value=manifest)
     )
+    if ref_type is None:
+        ref_type = "branch" if running_branch else ""
     with contextlib.ExitStack() as stack:
         stdout = stack.enter_context(mock.patch("sys.stdout", new=io.StringIO()))
         stderr = stack.enter_context(mock.patch("sys.stderr", new=io.StringIO()))
         stack.enter_context(
             mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
-                    "TARGET_BRANCH": "mirror-test",
+                    "TARGET_BRANCH": target_branch,
+                    "GITHUB_REF_NAME": running_branch or "",
+                    "GITHUB_REF_TYPE": ref_type,
+                    "GITHUB_ACTIONS": "true" if github_actions else "",
                     "BASE_URL": base_url,
                     "GITHUB_STEP_SUMMARY": str(summary_path),
                 },
@@ -755,26 +876,28 @@ class ArchiveSummaryRunTests(unittest.TestCase):
                 summary,
             )
 
-    def test_pending_when_only_archive_changed(self) -> None:
+    def test_archive_only_change_creates_commit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
             self.assertEqual(0, run_main(root, repository, self.manifest(), self.fetch)[0])
             before = git(remote, "rev-parse", "refs/heads/mirror-test").stdout
+            changed_manifest = self.manifest(("2.5", "2.6"))
             code, stdout, _stderr, summary = run_main(
-                root, repository, self.manifest(("2.5", "2.6")), self.fetch
+                root, repository, changed_manifest, self.fetch
             )
             self.assertEqual(0, code)
-            self.assertEqual(before, git(remote, "rev-parse", "refs/heads/mirror-test").stdout)
-            self.assertIn("**Result: NO CHANGE**", summary)
+            after = git(remote, "rev-parse", "refs/heads/mirror-test").stdout
+            self.assertNotEqual(before, after)
+            self.assertIn("**Result: CHANGED**", summary)
             self.assert_archive_line(
-                "archive.json: PENDING - archive section changed but no Markdown changed; "
-                "archive-only commits are not supported yet",
+                f"archive.json: UPDATED - 2 rows, sha256 {self.archive_digest(changed_manifest)} - "
+                f"archive-only commit {after.strip()[:12]}",
                 stdout,
                 summary,
             )
 
-    def test_pending_wording_when_markdown_failed(self) -> None:
+    def test_not_updated_when_every_markdown_entry_failed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
@@ -784,8 +907,106 @@ class ArchiveSummaryRunTests(unittest.TestCase):
             self.assertEqual(1, code)
             self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote)).stdout)
             self.assert_archive_line(
-                "archive.json: PENDING - archive section changed but no Markdown was mirrored; "
-                "archive-only commits are not supported yet",
+                "archive.json: NOT UPDATED - 2 entries failed this run",
+                stdout,
+                summary,
+            )
+
+    def test_failed_entry_keeps_archive_out_of_successful_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            self.assertEqual(0, run_main(root, repository, self.manifest(), self.fetch)[0])
+            before = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            archive_before = git(remote, "rev-parse", f"{before}:{mirror.ARCHIVE_DEST}").stdout
+
+            self.bodies = {"one": b"one content v2\n", "two": b"two content\n"}
+            manifest = self.manifest(("2.5", "2.6"))
+            manifest = dataclasses.replace(
+                manifest,
+                live_sources=tuple(
+                    dataclasses.replace(source, version="2.8") if source.id == "one" else source
+                    for source in manifest.live_sources
+                ),
+            )
+
+            def fetch(source: Source, **_kwargs: object) -> FetchResult:
+                if source.id == "two":
+                    return FetchResult("404", None)
+                return FetchResult("200", self.bodies[source.id])
+
+            code, stdout, stderr, summary = run_main(root, repository, manifest, fetch)
+
+            self.assertEqual(1, code)
+            head = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            self.assertEqual(before, git(remote, "rev-parse", f"{head}~1").stdout.strip())
+            self.assertEqual(
+                ["cp-cps/one.md"],
+                git(remote, "diff-tree", "--no-commit-id", "--name-only", "-r", head).stdout.splitlines(),
+            )
+            self.assertEqual(
+                archive_before,
+                git(remote, "rev-parse", f"{head}:{mirror.ARCHIVE_DEST}").stdout,
+            )
+            self.assertIn(
+                "Archive index: archive.json not updated (1 entry failed this run)",
+                git(remote, "show", "-s", "--format=%B", head).stdout,
+            )
+            self.assertIn("| UPDATED | one |", summary)
+            self.assertIn("| FAILED | two |", summary)
+            self.assertIn("SKIP archive.json: not updated because 1 entry failed this run", stderr)
+            self.assert_archive_line(
+                "archive.json: NOT UPDATED - 1 entry failed this run",
+                stdout,
+                summary,
+            )
+
+    def test_failed_entry_with_unchanged_archive_reports_not_updated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            manifest = self.manifest()
+            self.assertEqual(0, run_main(root, repository, manifest, self.fetch)[0])
+            before = git(remote, "rev-parse", "refs/heads/mirror-test").stdout
+
+            def fetch(source: Source, **_kwargs: object) -> FetchResult:
+                if source.id == "two":
+                    return FetchResult("404", None)
+                return FetchResult("200", self.bodies[source.id])
+
+            code, stdout, _stderr, summary = run_main(root, repository, manifest, fetch)
+
+            self.assertEqual(1, code)
+            self.assertEqual(before, git(remote, "rev-parse", "refs/heads/mirror-test").stdout)
+            self.assertIn("| FAILED | two |", summary)
+            self.assert_archive_line(
+                "archive.json: NOT UPDATED - 1 entry failed this run",
+                stdout,
+                summary,
+            )
+
+    def test_failed_entry_withholds_archive_only_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            self.assertEqual(0, run_main(root, repository, self.manifest(), self.fetch)[0])
+            before = git(remote, "rev-parse", "refs/heads/mirror-test").stdout
+
+            def fetch(source: Source, **_kwargs: object) -> FetchResult:
+                if source.id == "two":
+                    return FetchResult("404", None)
+                return FetchResult("200", self.bodies[source.id])
+
+            code, stdout, _stderr, summary = run_main(
+                root, repository, self.manifest(("2.5", "2.6")), fetch
+            )
+
+            self.assertEqual(1, code)
+            self.assertEqual(before, git(remote, "rev-parse", "refs/heads/mirror-test").stdout)
+            self.assertIn("| SKIPPED | one |", summary)
+            self.assertIn("| FAILED | two |", summary)
+            self.assert_archive_line(
+                "archive.json: NOT UPDATED - 1 entry failed this run",
                 stdout,
                 summary,
             )
@@ -1365,7 +1586,46 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn("Source: https://example.test/one.md", git(repository, "show", "-s", "--format=%B", commit).stdout)
             self.assertIn(f"SHA-256: {hashlib.sha256(body).hexdigest()}", git(repository, "show", "-s", "--format=%B", commit).stdout)
             self.assertIn("Version: 2.7", git(repository, "show", "-s", "--format=%B", commit).stdout)
-            self.assertIn("Effective date: 2026-01-15", git(repository, "show", "-s", "--format=%B", commit).stdout)
+            self.assertIn("Effective-Date: 2026-01-15", git(repository, "show", "-s", "--format=%B", commit).stdout)
+
+    def test_mirror_commit_trailers_parse_with_git(self) -> None:
+        body = b"published\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            source = Source(
+                "one",
+                "https://example.test/one.md",
+                "cp-cps/one.md",
+                hashlib.sha256(body).hexdigest(),
+                "2.7",
+                "2026-01-15",
+            )
+            with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                "mirror.fetch_source", return_value=FetchResult("200", body)
+            ):
+                changed, _retags, failed = mirror.process_sources(
+                    repository,
+                    repository,
+                    [source],
+                    [],
+                    remote=str(remote),
+                    target_branch_exists=False,
+                    archive_content=b'{"schemaVersion": 1}\n',
+                    archive_row_count_value=0,
+                )
+            self.assertFalse(failed)
+            self.assertEqual(1, len(changed))
+            message = git(repository, "show", "-s", "--format=%B", "HEAD").stdout
+            parsed = subprocess.run(
+                ["git", "interpret-trailers", "--parse"],
+                check=True,
+                input=message,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ).stdout
+            self.assertEqual("Version: 2.7\nEffective-Date: 2026-01-15\n", parsed)
 
     def test_commit_message_trailers_are_not_wrapped(self) -> None:
         version = "2." + "7" * 80
@@ -1376,10 +1636,10 @@ class ArchiveTests(unittest.TestCase):
         )
         lines = message.splitlines()
         self.assertEqual(f"Version: {version}", lines[-2])
-        self.assertEqual(f"Effective date: {effective_date}", lines[-1])
+        self.assertEqual(f"Effective-Date: {effective_date}", lines[-1])
         self.assertIn("Archive index: archive.json unchanged", lines)
 
-    def test_commit_metadata_replaces_control_characters(self) -> None:
+    def test_control_characters_in_version_are_rejected_as_invalid_tags(self) -> None:
         body = b"published\n"
         source = Source(
             "one",
@@ -1395,21 +1655,15 @@ class ArchiveTests(unittest.TestCase):
             with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
                 "mirror.fetch_source", return_value=FetchResult("200", body)
             ):
-                changed, _retags, failed = mirror.process_sources(
-                    repository,
-                    repository,
-                    [source],
-                    [],
-                    remote=str(remote),
-                    target_branch_exists=False,
-                )
-            self.assertFalse(failed)
-            self.assertEqual(1, len(changed))
-            message = git(repository, "show", "-s", "--format=%B", "HEAD").stdout
-            self.assertIn("Version: 2.7 ::warning", message)
-            self.assertIn("Effective date: 2026-01-15", message)
-            self.assertNotIn("Effective date: 2026-01-15\r", message)
-            self.assertNotIn("Version: 2.7\n::warning", message)
+                with self.assertRaisesRegex(RuntimeError, "invalid ref"):
+                    mirror.process_sources(
+                        repository,
+                        repository,
+                        [source],
+                        [],
+                        remote=str(remote),
+                        target_branch_exists=False,
+                    )
 
     def test_workflow_commits_archive_with_changed_markdown(self) -> None:
         body = b"published\n"
@@ -1436,7 +1690,7 @@ class ArchiveTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -1456,8 +1710,8 @@ class ArchiveTests(unittest.TestCase):
             commit = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout.split()[0]
             changed_files = git(repository, "diff-tree", "--no-commit-id", "--name-only", "-r", commit).stdout.splitlines()
             self.assertEqual([mirror.ARCHIVE_DEST, "cp-cps/one.md"], changed_files)
-            tag = mirror.tag_name("one", commit)
-            self.assertIn(f"{commit}\trefs/tags/{tag}\n", git(repository, "ls-remote", "--tags", str(remote)).stdout)
+            tag = mirror.tag_name("one", "2.7")
+            self.assertIn(f"{commit}\trefs/tags/{tag}^{{}}\n", git(repository, "ls-remote", "--tags", str(remote)).stdout)
             remote_body = git(remote, "show", f"{commit}:cp-cps/one.md").stdout.encode()
             self.assertEqual(source.expected_sha256, hashlib.sha256(remote_body).hexdigest())
             self.assertEqual(
@@ -1524,7 +1778,7 @@ class ArchiveTests(unittest.TestCase):
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()) as stderr,
-                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch.dict(os.environ, {**RUN_ENV_DEFAULTS, "REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
                 mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)),
@@ -1571,7 +1825,7 @@ class ArchiveTests(unittest.TestCase):
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()) as stderr,
-                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch.dict(os.environ, {**RUN_ENV_DEFAULTS, "REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
                 mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", body)),
@@ -1650,7 +1904,13 @@ class GateTests(unittest.TestCase):
             root = Path(directory)
             repository, remote = make_repository(root)
             rows: list[SummaryRow] = []
-            source = Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], GOOD_SOURCE["dest"])
+            source = Source(
+                GOOD_SOURCE["id"],
+                GOOD_SOURCE["url"],
+                GOOD_SOURCE["dest"],
+                version="1",
+                effective_date="2026-01-01",
+            )
             before = git(repository, "rev-parse", "HEAD").stdout.strip()
             with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
                 "mirror.fetch_source", return_value=FetchResult("incomplete-body", None)
@@ -1676,7 +1936,13 @@ class GateTests(unittest.TestCase):
             body = b"published content\n"
             add_bot_source_commit(repository, body=body)
             seed_remote_branch(repository, remote)
-            source = Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], GOOD_SOURCE["dest"])
+            source = Source(
+                GOOD_SOURCE["id"],
+                GOOD_SOURCE["url"],
+                GOOD_SOURCE["dest"],
+                version="1",
+                effective_date="2026-01-01",
+            )
             rows: list[SummaryRow] = []
             real_run_git = mirror.run_git
 
@@ -1704,6 +1970,52 @@ class GateTests(unittest.TestCase):
             self.assertEqual("-", rows[0].commit)
             self.assertEqual("-", rows[0].tag)
 
+    def test_tag_inspection_failures_are_row_local_and_push_nothing(self) -> None:
+        def fail_ls_remote(args) -> bool:
+            return list(args[:3]) == ["ls-remote", "--exit-code", "--tags"]
+
+        def fail_tag_fetch(args) -> bool:
+            return list(args[:2]) == ["fetch", "--no-tags"] and str(args[-1]).startswith("refs/tags/")
+
+        for name, should_fail in (("ls-remote", fail_ls_remote), ("fetch", fail_tag_fetch)):
+            with self.subTest(failure=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository, remote = make_repository(root)
+                body = b"new content\n"
+                source = {**GOOD_SOURCE, "version": "2.7", "effective_date": "2026-01-15"}
+                seed_remote_branch(repository, remote)
+                git(repository, "checkout", "-q", "-b", "side")
+                tagged = add_bot_source_commit(repository, source, body)
+                tag = tag_name(source["id"], "2.7")
+                git(repository, "tag", "-a", tag, tagged, "-m", "existing")
+                git(repository, "push", "origin", f"refs/tags/{tag}")
+                git(repository, "checkout", "-q", "-")
+                git(repository, "tag", "-d", tag)
+                before = git(remote, "rev-parse", "refs/heads/mirror-test").stdout
+                real_run_git = mirror.run_git
+
+                def failing_run_git(repo: Path, args, *, check: bool = True):
+                    if should_fail(args):
+                        if check:
+                            raise subprocess.CalledProcessError(128, args, b"", b"remote hung up")
+                        return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"remote hung up")
+                    return real_run_git(repo, args, check=check)
+
+                code, _stdout, stderr, summary = run_main(
+                    root,
+                    repository,
+                    manifest_for_sources([source]),
+                    lambda _source, **_kwargs: FetchResult("200", body),
+                    extra_patches=(mock.patch("mirror.run_git", side_effect=failing_run_git),),
+                )
+                self.assertEqual(1, code)
+                self.assertNotIn("Run aborted:", summary)
+                self.assertIn(f"| FAILED | {source['id']} |", summary)
+                self.assertIn("| tag-check-error |", summary)
+                self.assertIn("| tag-check | - | - |", summary)
+                self.assertIn("remote hung up", stderr)
+                self.assertEqual(before, git(remote, "rev-parse", "refs/heads/mirror-test").stdout)
+
     def test_git_log_failure_is_row_local(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1711,7 +2023,13 @@ class GateTests(unittest.TestCase):
             body = b"published content\n"
             add_bot_source_commit(repository, body=body)
             seed_remote_branch(repository, remote)
-            source = Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], GOOD_SOURCE["dest"])
+            source = Source(
+                GOOD_SOURCE["id"],
+                GOOD_SOURCE["url"],
+                GOOD_SOURCE["dest"],
+                version="1",
+                effective_date="2026-01-01",
+            )
             rows: list[SummaryRow] = []
             real_run_git = mirror.run_git
 
@@ -1761,7 +2079,13 @@ class GateTests(unittest.TestCase):
                 subject,
             )
             seed_remote_branch(repository, remote)
-            source = Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], GOOD_SOURCE["dest"])
+            source = Source(
+                GOOD_SOURCE["id"],
+                GOOD_SOURCE["url"],
+                GOOD_SOURCE["dest"],
+                version="1",
+                effective_date="2026-01-01",
+            )
             rows: list[SummaryRow] = []
             with mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch(
                 "mirror.fetch_source", return_value=FetchResult("200", body)
@@ -1803,7 +2127,13 @@ class GateTests(unittest.TestCase):
                 subject,
             )
             seed_remote_branch(repository, remote)
-            source = Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], GOOD_SOURCE["dest"])
+            source = Source(
+                GOOD_SOURCE["id"],
+                GOOD_SOURCE["url"],
+                GOOD_SOURCE["dest"],
+                version="1",
+                effective_date="2026-01-01",
+            )
             rows: list[SummaryRow] = []
             with mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch(
                 "mirror.fetch_source", return_value=FetchResult("200", body)
@@ -1824,8 +2154,8 @@ class GateTests(unittest.TestCase):
             self.assertIn("SKIP", stderr.getvalue())
 
     def test_git_show_failure_is_row_local(self) -> None:
-        first = {**GOOD_SOURCE, "id": "first", "url": "https://example.test/first.md", "dest": "cp-cps/first.md"}
-        second = {**GOOD_SOURCE, "id": "second", "url": "https://example.test/second.md", "dest": "cp-cps/second.md"}
+        first = {**GOOD_SOURCE, "id": "first", "url": "https://example.test/first.md", "dest": "cp-cps/first.md", "version": "1", "effective_date": "2026-01-01"}
+        second = {**GOOD_SOURCE, "id": "second", "url": "https://example.test/second.md", "dest": "cp-cps/second.md", "version": "1", "effective_date": "2026-01-01"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
@@ -1870,8 +2200,8 @@ class GateTests(unittest.TestCase):
             self.assertIn("FAIL first: could not inspect destination commit", stderr.getvalue())
 
     def test_malformed_git_show_output_is_row_local(self) -> None:
-        first = {**GOOD_SOURCE, "id": "first", "url": "https://example.test/first.md", "dest": "cp-cps/first.md"}
-        second = {**GOOD_SOURCE, "id": "second", "url": "https://example.test/second.md", "dest": "cp-cps/second.md"}
+        first = {**GOOD_SOURCE, "id": "first", "url": "https://example.test/first.md", "dest": "cp-cps/first.md", "version": "1", "effective_date": "2026-01-01"}
+        second = {**GOOD_SOURCE, "id": "second", "url": "https://example.test/second.md", "dest": "cp-cps/second.md", "version": "1", "effective_date": "2026-01-01"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, remote = make_repository(root)
@@ -1955,7 +2285,13 @@ class GateTests(unittest.TestCase):
             body = b"published content\n"
             add_bot_source_commit(repository, body=body, message="published")
             seed_remote_branch(repository, remote)
-            source = Source(GOOD_SOURCE["id"], GOOD_SOURCE["url"], GOOD_SOURCE["dest"])
+            source = Source(
+                GOOD_SOURCE["id"],
+                GOOD_SOURCE["url"],
+                GOOD_SOURCE["dest"],
+                version="1",
+                effective_date="2026-01-01",
+            )
             rows: list[SummaryRow] = []
             with mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
                 "mirror.fetch_source", return_value=FetchResult("200", body)
@@ -2058,7 +2394,7 @@ class GateTests(unittest.TestCase):
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
-                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch.dict(os.environ, {**RUN_ENV_DEFAULTS, "REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
                 mock.patch("mirror.fetch_manifest", return_value=manifest),
                 mock.patch("mirror.fetch_source", return_value=FetchResult("200", b"new content\n")),
@@ -2095,7 +2431,7 @@ class GateTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -2114,26 +2450,6 @@ class GateTests(unittest.TestCase):
             self.assertNotIn("| ADDED |", summary)
             self.assertNotIn("| UPDATED |", summary)
             self.assertIn("| FAILED |", summary)
-            tags = git(repository, "ls-remote", "--tags", str(remote))
-            self.assertEqual("", tags.stdout)
-
-    # TODO(prod): Assert the main-branch rejection text and that the remote has no refs/heads/main.
-    def test_main_target_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            repository, remote = make_repository(root)
-            manifest = manifest_for_sources([GOOD_SOURCE])
-            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
-                os.environ,
-                {
-                    "REMOTE": "origin",
-                    "TARGET_BRANCH": "main",
-                    "BASE_URL": BASE_URL,
-                    "GITHUB_STEP_SUMMARY": "",
-                },
-                clear=False,
-            ), mock.patch("mirror.repo_root", return_value=repository), mock.patch("mirror.fetch_manifest", return_value=manifest):
-                self.assertEqual(1, mirror.main())
             tags = git(repository, "ls-remote", "--tags", str(remote))
             self.assertEqual("", tags.stdout)
 
@@ -2165,7 +2481,7 @@ class GateTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -2193,7 +2509,7 @@ class GateTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -2208,9 +2524,9 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(0, mirror.main())
             second_summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("**Result: RETAGGED**", second_summary)
-            tag = tag_name(GOOD_SOURCE["id"], mirror_commit)
+            tag = tag_name(GOOD_SOURCE["id"], "1")
             tags = git(repository, "ls-remote", "--tags", str(remote)).stdout
-            self.assertIn(f"{mirror_commit}\trefs/tags/{tag}\n", tags)
+            self.assertIn(f"{mirror_commit}\trefs/tags/{tag}^{{}}\n", tags)
             self.assertNotIn(f"{advanced_sha}\trefs/tags/{tag}\n", tags)
 
     def test_human_authored_identical_content_is_not_retagged(self) -> None:
@@ -2224,6 +2540,10 @@ class GateTests(unittest.TestCase):
             path.write_bytes(body)
             git(repository, "add", GOOD_SOURCE["dest"])
             git(repository, "commit", "-m", "published")
+            manifest = manifest_for_sources([GOOD_SOURCE])
+            (repository / mirror.ARCHIVE_DEST).write_bytes(mirror.render_archive(manifest, BASE_URL))
+            git(repository, "add", mirror.ARCHIVE_DEST)
+            git(repository, "commit", "-m", "archive")
             seed_remote_branch(repository, remote)
             branch_before = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout
             hook = remote / "hooks" / "pre-receive"
@@ -2233,7 +2553,7 @@ class GateTests(unittest.TestCase):
             manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2271,8 +2591,12 @@ class GateTests(unittest.TestCase):
             mirror_message = f"mirror: update {GOOD_SOURCE['id']} (sha256 {hashlib.sha256(body).hexdigest()[:12]})"
             git(repository, "commit", "-m", mirror_message)
             commit = git(repository, "rev-parse", "HEAD").stdout.strip()
-            tag = tag_name(GOOD_SOURCE["id"], commit)
+            tag = tag_name(GOOD_SOURCE["id"], "1")
             git(repository, "tag", tag)
+            archive_manifest = manifest_for_sources([GOOD_SOURCE])
+            (repository / mirror.ARCHIVE_DEST).write_bytes(mirror.render_archive(archive_manifest, BASE_URL))
+            git(repository, "add", mirror.ARCHIVE_DEST)
+            git(repository, "commit", "-m", "archive")
             seed_remote_branch(repository, remote)
             git(repository, "push", "origin", f"refs/tags/{tag}")
             hooks = root / "hooks"
@@ -2285,7 +2609,7 @@ class GateTests(unittest.TestCase):
             manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2311,7 +2635,7 @@ class GateTests(unittest.TestCase):
             manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2325,14 +2649,14 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(0, mirror.main())
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
             commit = branch.stdout.split()[0]
-            tag = tag_name(GOOD_SOURCE["id"], commit)
+            tag = tag_name(GOOD_SOURCE["id"], "1")
             summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("**Result: CHANGED**", summary)
             self.assertNotIn("| FAILED |", summary)
             self.assertIn(f"| ADDED | {GOOD_SOURCE['id']} | https://example.test/cp-cps.md | 200 | {len(body)} |", summary)
             self.assertIn(f"| tagged | {commit[:12]} | {tag} |", summary)
             tags = git(repository, "ls-remote", "--tags", str(remote))
-            self.assertIn(f"{commit}\trefs/tags/{tag}\n", tags.stdout)
+            self.assertIn(f"{commit}\trefs/tags/{tag}^{{}}\n", tags.stdout)
 
     def test_tag_push_failure_is_failed_then_retagged(self) -> None:
         body = b"new content\n"
@@ -2357,9 +2681,9 @@ class GateTests(unittest.TestCase):
             git(remote, "config", "core.hooksPath", str(hooks))
             summary_path = root / "summary.md"
             manifest = manifest_for_sources([GOOD_SOURCE])
-            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
+            with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2375,13 +2699,19 @@ class GateTests(unittest.TestCase):
             self.assertIn("**Result: FAILED**", summary)
             self.assertNotIn("| ADDED |", summary)
             self.assertNotIn("| UPDATED |", summary)
-            self.assertIn("| FAILED |", summary)
             branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
-            self.assertNotEqual("", branch.stdout)
+            commit = branch.stdout.split()[0]
+            self.assertIn(f"| tag-push-error | {len(body)} |", summary)
+            self.assertIn(f"| tag-push | {commit[:12]} | - |", summary)
+            self.assertIn("could not push tag", stderr.getvalue())
             self.assertEqual("", git(repository, "ls-remote", "--tags", str(remote)).stdout)
+            self.assertTrue(marker.exists())
+            tag = tag_name(GOOD_SOURCE["id"], "1")
+            # The failed push leaves the local tag behind in this reused clone.
+            self.assertEqual("tag", git(repository, "cat-file", "-t", f"refs/tags/{tag}").stdout.strip())
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2396,17 +2726,27 @@ class GateTests(unittest.TestCase):
             second_summary = summary_path.read_text(encoding="utf-8")
             second_summary = "### ATS mirror" + second_summary.rsplit("### ATS mirror", 1)[1]
             self.assertIn("**Result: RETAGGED**", second_summary)
-            self.assertIn("| RETAGGED |", second_summary)
-            self.assertIn("| retagged |", second_summary)
+            self.assertIn(f"| retagged | {commit[:12]} | {tag} |", second_summary)
             self.assertNotIn("Run aborted:", second_summary)
-            branch = git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test")
-            commit = branch.stdout.split()[0]
-            tag = tag_name(GOOD_SOURCE["id"], commit)
-            self.assertIn(f"{commit}\trefs/tags/{tag}\n", git(repository, "ls-remote", "--tags", str(remote)).stdout)
+            self.assertEqual("tag", git(remote, "cat-file", "-t", f"refs/tags/{tag}").stdout.strip())
+            self.assertEqual(commit, git(remote, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip())
+            source = manifest.live_sources[0]
+            expected_message = (
+                f"{source.id} v{source.version}, effective {source.effective_date}\n\n"
+                f"SHA-256: {hashlib.sha256(body).hexdigest()}\n"
+                f"Source: {source.url}"
+            )
+            tag_object = git(remote, "cat-file", "-p", f"refs/tags/{tag}").stdout
+            self.assertTrue(tag_object.endswith(f"\n\n{expected_message}\n"), tag_object)
+            self.assertIn(f"\nobject {commit}\n", "\n" + tag_object)
+            self.assertEqual(
+                f"{mirror.BOT_NAME} <{mirror.BOT_EMAIL}>",
+                git(remote, "for-each-ref", "--format=%(taggername) %(taggeremail)", f"refs/tags/{tag}").stdout.strip(),
+            )
 
     def test_one_retag_failure_does_not_abort_later_retags(self) -> None:
-        first = {**GOOD_SOURCE, "id": "first", "url": "https://example.test/first.md", "dest": "cp-cps/first.md"}
-        second = {**GOOD_SOURCE, "id": "second", "url": "https://example.test/second.md", "dest": "cp-cps/second.md"}
+        first = {**GOOD_SOURCE, "id": "first", "url": "https://example.test/first.md", "dest": "cp-cps/first.md", "version": "1", "effective_date": "2026-01-01"}
+        second = {**GOOD_SOURCE, "id": "second", "url": "https://example.test/second.md", "dest": "cp-cps/second.md", "version": "1", "effective_date": "2026-01-01"}
         first_body = b"first content\n"
         second_body = b"second content\n"
         with tempfile.TemporaryDirectory() as directory:
@@ -2438,7 +2778,7 @@ class GateTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -2459,13 +2799,13 @@ class GateTests(unittest.TestCase):
             self.assertIn("| FAILED | first |", summary)
             self.assertIn("| RETAGGED | second |", summary)
             self.assertNotIn("Run aborted:", summary)
-            first_tag = tag_name(first["id"], first_commit)
-            second_tag = tag_name(second["id"], second_commit)
+            first_tag = tag_name(first["id"], "1")
+            second_tag = tag_name(second["id"], "1")
             tags = git(repository, "ls-remote", "--tags", str(remote)).stdout
-            self.assertNotIn(f"{first_commit}\trefs/tags/{first_tag}\n", tags)
-            self.assertIn(f"{second_commit}\trefs/tags/{second_tag}\n", tags)
+            self.assertNotIn(f"{first_commit}\trefs/tags/{first_tag}^{{}}\n", tags)
+            self.assertIn(f"{second_commit}\trefs/tags/{second_tag}^{{}}\n", tags)
 
-    def test_skip_on_missing_remote_branch_uses_placeholder_commit(self) -> None:
+    def test_archive_only_change_creates_missing_remote_branch(self) -> None:
         body = b"published content\n"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2481,7 +2821,7 @@ class GateTests(unittest.TestCase):
             manifest = manifest_for_sources([GOOD_SOURCE])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()), mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2494,9 +2834,9 @@ class GateTests(unittest.TestCase):
             ):
                 self.assertEqual(0, mirror.main())
             summary = summary_path.read_text(encoding="utf-8")
-            self.assertIn("**Result: NO CHANGE**", summary)
-            self.assertIn(f"| skipped | - | - |", summary)
-            self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout)
+            self.assertIn("**Result: CHANGED**", summary)
+            self.assertIn("archive-only commit", summary)
+            self.assertNotEqual("", git(repository, "ls-remote", "--heads", str(remote), "refs/heads/mirror-test").stdout)
             self.assertEqual("", git(repository, "ls-remote", "--tags", str(remote)).stdout)
 
     def test_aborted_run_renders_failed_summary_and_logs_error(self) -> None:
@@ -2508,7 +2848,7 @@ class GateTests(unittest.TestCase):
             error = r"tag|name\bad"
             with mock.patch("sys.stdout", new=io.StringIO()) as stdout, mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2538,7 +2878,7 @@ class GateTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -2566,7 +2906,7 @@ class GateTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -2595,7 +2935,7 @@ class GateTests(unittest.TestCase):
                 mock.patch("sys.stderr", new=io.StringIO()),
                 mock.patch.dict(
                     os.environ,
-                    {
+                    {**RUN_ENV_DEFAULTS,
                         "REMOTE": "origin",
                         "TARGET_BRANCH": "mirror-test",
                         "BASE_URL": BASE_URL,
@@ -2621,7 +2961,7 @@ class GateTests(unittest.TestCase):
             manifest = manifest_for_sources([GOOD_SOURCE, second])
             with mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as stderr, mock.patch.dict(
                 os.environ,
-                {
+                {**RUN_ENV_DEFAULTS,
                     "REMOTE": "origin",
                     "TARGET_BRANCH": "mirror-test",
                     "BASE_URL": BASE_URL,
@@ -2638,7 +2978,7 @@ class GateTests(unittest.TestCase):
             commit = branch.stdout.split()[0]
             tags = git(repository, "ls-remote", "--tags", str(remote))
             tree = git(remote, "ls-tree", "-r", "--name-only", commit)
-            self.assertIn(f"{commit}\trefs/tags/{tag_name(GOOD_SOURCE['id'], commit)}\n", tags.stdout)
+            self.assertIn(f"{commit}\trefs/tags/{tag_name(GOOD_SOURCE['id'], '1')}^{{}}\n", tags.stdout)
             self.assertIn(GOOD_SOURCE["dest"] + "\n", tree.stdout)
             self.assertNotIn(second["dest"] + "\n", tree.stdout)
             self.assertIn(
@@ -2655,7 +2995,7 @@ class GateTests(unittest.TestCase):
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
-                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch.dict(os.environ, {**RUN_ENV_DEFAULTS, "REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
                 mock.patch("mirror.fetch_manifest", side_effect=ValueError("manifest entity ats is missing")),
             ):
@@ -2665,7 +3005,7 @@ class GateTests(unittest.TestCase):
             self.assertIn("manifest entity ats is missing", summary)
             self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote)).stdout)
 
-    def test_empty_live_entries_report_no_change(self) -> None:
+    def test_empty_live_entries_commit_empty_archive_only(self) -> None:
         manifest = mirror.Manifest("ats", (), (), ())
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2674,14 +3014,15 @@ class GateTests(unittest.TestCase):
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()) as stderr,
-                mock.patch.dict(os.environ, {"REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch.dict(os.environ, {**RUN_ENV_DEFAULTS, "REMOTE": "origin", "TARGET_BRANCH": "mirror-test", "BASE_URL": BASE_URL, "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
                 mock.patch("mirror.fetch_manifest", return_value=manifest),
             ):
                 self.assertEqual(0, mirror.main())
             self.assertIn("no live entries found for entity ats", stderr.getvalue())
-            self.assertIn("**Result: NO CHANGE**", summary_path.read_text(encoding="utf-8"))
-            self.assertEqual("", git(repository, "ls-remote", "--heads", str(remote)).stdout)
+            self.assertIn("**Result: CHANGED**", summary_path.read_text(encoding="utf-8"))
+            self.assertIn("archive-only commit", summary_path.read_text(encoding="utf-8"))
+            self.assertNotEqual("", git(repository, "ls-remote", "--heads", str(remote)).stdout)
 
     def test_base_url_is_required(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2691,7 +3032,7 @@ class GateTests(unittest.TestCase):
             with (
                 mock.patch("sys.stdout", new=io.StringIO()),
                 mock.patch("sys.stderr", new=io.StringIO()),
-                mock.patch.dict(os.environ, {"BASE_URL": "", "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
+                mock.patch.dict(os.environ, {**RUN_ENV_DEFAULTS, "TARGET_BRANCH": "mirror-test", "BASE_URL": "", "GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False),
                 mock.patch("mirror.repo_root", return_value=repository),
             ):
                 self.assertEqual(1, mirror.main())
@@ -2736,7 +3077,7 @@ class OutcomeRunTests(unittest.TestCase):
                 ),
                 (),
                 tuple(
-                    Source(name, f"{BASE_URL}/{name}.md", f"cp-cps/{name}.md")
+                    Source(name, f"{BASE_URL}/{name}.md", f"cp-cps/{name}.md", version="2.7", effective_date="2026-01-15")
                     for name in bodies
                 ),
             )
@@ -2766,7 +3107,7 @@ class SummaryRenderingTests(unittest.TestCase):
                 "newhash",
                 "tagged",
                 "0123456789ab",
-                "dev/new-source/0123456789ab",
+                "new-source/v2.7",
             ),
             SummaryRow(
                 "SKIPPED",
@@ -2800,16 +3141,25 @@ class SummaryRenderingTests(unittest.TestCase):
                 "archive.json: UPDATED - 3 rows, sha256 aaaaaaaaaaaa - in commit 123456789abc",
             ),
             (
+                {
+                    "processed": True,
+                    "commit": "123456789abcdef",
+                    "pushed": True,
+                    "failed_after_push": 1,
+                },
+                "archive.json: UPDATED - 3 rows, sha256 aaaaaaaaaaaa - in commit 123456789abc (1 entry failed after push)",
+            ),
+            (
                 {"processed": True, "commit": "123456789abcdef"},
                 "archive.json: NOT PUSHED - 3 rows, sha256 aaaaaaaaaaaa - committed locally in 123456789abc, push not verified",
             ),
             (
-                {"processed": True},
-                "archive.json: PENDING - archive section changed but no Markdown changed; archive-only commits are not supported yet",
+                {"processed": True, "run_failed": True},
+                "archive.json: PENDING - archive section changed but Markdown mirroring failed; archive-only commit withheld",
             ),
             (
-                {"processed": True, "run_failed": True},
-                "archive.json: PENDING - archive section changed but no Markdown was mirrored; archive-only commits are not supported yet",
+                {"processed": True, "run_failed": True, "failed_entries": 2},
+                "archive.json: NOT UPDATED - 2 entries failed this run",
             ),
             ({}, "archive.json: NOT EVALUATED"),
         ]
@@ -2819,9 +3169,17 @@ class SummaryRenderingTests(unittest.TestCase):
                     expected,
                     mirror.archive_summary_line(rendered_hash, "b" * 64, 3, **kwargs),
                 )
+        with self.assertRaisesRegex(RuntimeError, "has no commit after a successful run"):
+            mirror.archive_summary_line(rendered_hash, "b" * 64, 3, processed=True)
         self.assertEqual(
             "archive.json: UNCHANGED - 3 rows, sha256 aaaaaaaaaaaa",
             mirror.archive_summary_line(rendered_hash, rendered_hash, 3),
+        )
+        self.assertEqual(
+            "archive.json: NOT UPDATED - 1 entry failed this run",
+            mirror.archive_summary_line(
+                rendered_hash, rendered_hash, 3, processed=True, failed_entries=1
+            ),
         )
         self.assertEqual("archive.json: NOT EVALUATED", mirror.archive_summary_line(None, None))
         self.assertIn(
@@ -2838,7 +3196,7 @@ class SummaryRenderingTests(unittest.TestCase):
             summary,
         )
         self.assertIn(
-            r"| ADDED | new-source | https://example.test/new\|source.md | 200 | 25 | `newhash` | tagged | 0123456789ab | dev/new-source/0123456789ab |",
+            r"| ADDED | new-source | https://example.test/new\|source.md | 200 | 25 | `newhash` | tagged | 0123456789ab | new-source/v2.7 |",
             summary,
         )
         self.assertIn(
@@ -2894,7 +3252,7 @@ class SummaryRenderingTests(unittest.TestCase):
         with (
             mock.patch("sys.stdout", new=io.StringIO()) as stdout,
             mock.patch("sys.stderr", new=io.StringIO()),
-            mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False),
+            mock.patch.dict(os.environ, {**RUN_ENV_DEFAULTS, "GITHUB_STEP_SUMMARY": ""}, clear=False),
         ):
             write_summary([self.rows[0]], "origin", "mirror-dev")
         self.assertEqual(
@@ -2902,6 +3260,583 @@ class SummaryRenderingTests(unittest.TestCase):
             "archive.json: NOT EVALUATED\n",
             stdout.getvalue(),
         )
+
+
+class VersionTagCollisionAndTargetTests(unittest.TestCase):
+    def source_manifest(
+        self,
+        body: bytes,
+        *,
+        source_id: str = "one",
+        version: str = "2.7",
+        archive_versions: tuple[str, ...] = (),
+    ) -> tuple[mirror.Manifest, Source]:
+        source = Source(
+            source_id,
+            f"{BASE_URL}/{source_id}.md",
+            f"cp-cps/{source_id}.md",
+            hashlib.sha256(body).hexdigest(),
+            version,
+            "2026-01-15",
+        )
+        live = mirror.ManifestEntry(
+            source_id,
+            version,
+            "2026-01-15",
+            None,
+            f"/{source_id}.md",
+            source.expected_sha256,
+        )
+        archive = tuple(
+            mirror.ManifestEntry(
+                source_id,
+                archive_version,
+                "2025-01-15",
+                f"/{source_id}-{archive_version}.pdf",
+                None,
+                None,
+            )
+            for archive_version in archive_versions
+        )
+        return mirror.Manifest("ats", (live,), archive, (source,)), source
+
+    @staticmethod
+    def fetch(body: bytes):
+        return lambda _source, **_kwargs: FetchResult("200", body)
+
+    def create_remote_annotated_tag(
+        self,
+        repository: Path,
+        remote: Path,
+        source: Source,
+        commit: str,
+        body: bytes,
+    ) -> str:
+        tag = mirror.tag_name(source.id, source.version or "")
+        message = (
+            f"{source.id} v{source.version}, effective {source.effective_date}\n\n"
+            f"SHA-256: {hashlib.sha256(body).hexdigest()}\n"
+            f"Source: {source.url}"
+        )
+        git(repository, "-c", f"user.name={mirror.BOT_NAME}", "-c", f"user.email={mirror.BOT_EMAIL}", "-c", "tag.gpgSign=false", "tag", "-a", "-f", tag, commit, "-m", message)
+        git(repository, "push", str(remote), f"refs/tags/{tag}")
+        git(repository, "tag", "-d", tag)
+        return tag
+
+    def side_commit(self, repository: Path, source: Source, body: bytes) -> str:
+        """Commit body on a side branch that the target branch never contains."""
+
+        git(repository, "checkout", "-q", "-b", "side")
+        commit = add_bot_source_commit(
+            repository, {"id": source.id, "url": source.url, "dest": source.dest}, body, "side copy"
+        )
+        git(repository, "checkout", "-q", "-")
+        return commit
+
+    def tagger(self, remote: Path, tag: str) -> str:
+        return git(
+            remote, "for-each-ref", "--format=%(taggername) %(taggeremail)", f"refs/tags/{tag}"
+        ).stdout.strip()
+
+    def test_new_mirror_creates_exact_annotated_version_tag(self) -> None:
+        body = b"new content\n"
+        manifest, source = self.source_manifest(body)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            code, _stdout, _stderr, summary = run_main(root, repository, manifest, self.fetch(body))
+            self.assertEqual(0, code)
+            branch = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            tag = mirror.tag_name(source.id, source.version or "")
+            tag_object = git(remote, "cat-file", "-p", f"refs/tags/{tag}").stdout
+            expected = (
+                f"{source.id} v{source.version}, effective {source.effective_date}\n\n"
+                f"SHA-256: {source.expected_sha256}\n"
+                f"Source: {source.url}\n"
+            )
+            self.assertTrue(tag_object.startswith(f"object {branch}\ntype commit\ntag {tag}\n"), tag_object)
+            self.assertTrue(tag_object.endswith(f"\n\n{expected}"), tag_object)
+            self.assertEqual(f"{mirror.BOT_NAME} <{mirror.BOT_EMAIL}>", self.tagger(remote, tag))
+            self.assertIn(f"| ADDED | {source.id} |", summary)
+            self.assertIn(f"| tagged | {branch[:12]} | {tag} |", summary)
+            self.assertNotIn("refs/tags/dev/", git(remote, "show-ref").stdout)
+
+    def test_tag_message_replaces_control_characters(self) -> None:
+        source = Source(
+            "one",
+            "https://example.test/one.md",
+            "cp-cps/one.md",
+            None,
+            "2.7",
+            "2026-01-15\r\n::warning\x1b",
+        )
+        message = mirror.tag_message(source, "a" * 64)
+        self.assertEqual(
+            [
+                "one v2.7, effective 2026-01-15  ::warning ",
+                "",
+                f"SHA-256: {'a' * 64}",
+                "Source: https://example.test/one.md",
+            ],
+            message.split("\n"),
+        )
+
+    def test_existing_matching_tag_on_target_is_plain_skip(self) -> None:
+        body = b"same content\n"
+        manifest, source = self.source_manifest(body)
+        source_data = {"id": source.id, "url": source.url, "dest": source.dest}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            tagged = add_bot_source_commit(repository, source_data, body)
+            tag = self.create_remote_annotated_tag(repository, remote, source, tagged, body)
+            add_bot_source_commit(repository, source_data, b"later edit\n", "edit")
+            seed_remote_branch(repository, remote)
+            code, _stdout, stderr, summary = run_main(root, repository, manifest, self.fetch(body))
+            self.assertEqual(0, code)
+            self.assertIn("| UPDATED | one |", summary)
+            self.assertIn("| skipped |", summary)
+            self.assertNotIn("tag-elsewhere", summary)
+            self.assertNotIn("WARNING", stderr)
+            self.assertEqual(tagged, git(remote, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip())
+
+    def test_existing_matching_tag_elsewhere_is_reported_with_warning(self) -> None:
+        body = b"same content\n"
+        manifest, source = self.source_manifest(body)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            seed_remote_branch(repository, remote)
+            elsewhere = self.side_commit(repository, source, body)
+            tag = self.create_remote_annotated_tag(repository, remote, source, elsewhere, body)
+            code, _stdout, stderr, summary = run_main(root, repository, manifest, self.fetch(body))
+            self.assertEqual(0, code)
+            branch = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            self.assertIn("**Result: CHANGED**", summary)
+            self.assertIn(f"| tag-elsewhere {elsewhere[:12]} | {branch[:12]} | - |", summary)
+            self.assertIn(f"WARNING: tag {tag} already exists with matching bytes on {elsewhere}", stderr)
+            self.assertEqual(elsewhere, git(remote, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip())
+
+    def test_recovery_reports_tag_on_target_and_tag_elsewhere(self) -> None:
+        body = b"published content\n"
+        manifest, source = self.source_manifest(body)
+        source_data = {"id": source.id, "url": source.url, "dest": source.dest}
+        for elsewhere in (False, True):
+            with self.subTest(elsewhere=elsewhere), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository, remote = make_repository(root)
+                if elsewhere:
+                    tagged = self.side_commit(repository, source, body)
+                    add_bot_source_commit(repository, source_data, body)
+                else:
+                    tagged = add_bot_source_commit(repository, source_data, body)
+                tag = self.create_remote_annotated_tag(repository, remote, source, tagged, body)
+                seed_remote_branch(repository, remote)
+                code, _stdout, stderr, summary = run_main(root, repository, manifest, self.fetch(body))
+                self.assertEqual(0, code)
+                self.assertIn("0 retagged, 0 failed", summary)
+                self.assertIn("| SKIPPED | one |", summary)
+                if elsewhere:
+                    self.assertIn(f"| tag-elsewhere {tagged[:12]} |", summary)
+                    self.assertIn(f"WARNING: tag {tag} already exists", stderr)
+                else:
+                    self.assertIn("| skipped |", summary)
+                    self.assertNotIn("WARNING", stderr)
+
+    def test_new_mirror_tag_collision_fails_before_branch_update(self) -> None:
+        old_body = b"old content\n"
+        new_body = b"new content\n"
+        manifest, source = self.source_manifest(new_body)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            seed_remote_branch(repository, remote)
+            base = git(repository, "rev-parse", "HEAD").stdout.strip()
+            conflict_commit = self.side_commit(repository, source, old_body)
+            self.create_remote_annotated_tag(repository, remote, source, conflict_commit, old_body)
+            code, _stdout, stderr, summary = run_main(root, repository, manifest, self.fetch(new_body))
+            self.assertEqual(1, code)
+            self.assertIn("| tag-collision |", summary)
+            self.assertIn(f"tag collision for one/v2.7: tagged commit {conflict_commit}", stderr)
+            self.assertEqual(base, git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip())
+
+    def test_recovery_tag_collision_fails(self) -> None:
+        branch_body = b"branch content\n"
+        conflict_body = b"conflict content\n"
+        manifest, source = self.source_manifest(branch_body)
+        source_data = {"id": source.id, "url": source.url, "dest": source.dest}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            branch_commit = add_bot_source_commit(repository, source_data, branch_body)
+            git(repository, "push", str(remote), "HEAD:refs/heads/mirror-test")
+            conflict_commit = add_bot_source_commit(repository, source_data, conflict_body)
+            self.create_remote_annotated_tag(repository, remote, source, conflict_commit, conflict_body)
+            code, _stdout, _stderr, summary = run_main(root, repository, manifest, self.fetch(branch_body))
+            self.assertEqual(1, code)
+            self.assertIn("| tag-collision |", summary)
+            self.assertEqual(branch_commit, git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip())
+
+    def test_tag_failure_after_branch_push_is_row_local(self) -> None:
+        bodies = {"one": b"one content\n", "two": b"two content\n"}
+        sources = [
+            {
+                "id": entry_id,
+                "url": f"{BASE_URL}/{entry_id}.md",
+                "dest": f"cp-cps/{entry_id}.md",
+                "expected_sha256": hashlib.sha256(body).hexdigest(),
+            }
+            for entry_id, body in bodies.items()
+        ]
+        manifest = manifest_for_sources(sources)
+        for failure in ("collision", "create"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository, remote = make_repository(root)
+                seed_remote_branch(repository, remote)
+                conflict = self.side_commit(repository, manifest.live_sources[0], b"other bytes\n")
+                real_push_and_verify = mirror.push_and_verify
+                real_run_git = mirror.run_git
+
+                def push_then_collide(*args, **kwargs):
+                    real_push_and_verify(*args, **kwargs)
+                    git(repository, "push", str(remote), f"{conflict}:refs/tags/one/v1")
+
+                def fail_first_tag(repo: Path, args, *, check: bool = True):
+                    if "tag" in args and "-a" in args and "one/v1" in args:
+                        return subprocess.CompletedProcess(args, 128, stdout=b"", stderr=b"tag refused")
+                    return real_run_git(repo, args, check=check)
+
+                patch = (
+                    mock.patch("mirror.push_and_verify", side_effect=push_then_collide)
+                    if failure == "collision"
+                    else mock.patch("mirror.run_git", side_effect=fail_first_tag)
+                )
+                code, _stdout, stderr, summary = run_main(
+                    root,
+                    repository,
+                    manifest,
+                    lambda source, **_kwargs: FetchResult("200", bodies[source.id]),
+                    extra_patches=(patch,),
+                )
+                self.assertEqual(1, code)
+                self.assertNotIn("Run aborted:", summary)
+                one_commit = re.search(r"COMMIT one: \S+ at ([0-9a-f]{40})", stderr).group(1)
+                head = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+                status, action = (
+                    ("tag-collision", "tag-check") if failure == "collision" else ("tag-create-error", "tag-create")
+                )
+                self.assertIn(f"| FAILED | one | {BASE_URL}/one.md | {status} |", summary)
+                self.assertIn(f"| {action} | {one_commit[:12]} | - |", summary)
+                self.assertIn(f"| ADDED | two |", summary)
+                self.assertIn(f"| tagged | {head[:12]} | two/v1 |", summary)
+                self.assertEqual(head, git(remote, "rev-parse", "refs/tags/two/v1^{commit}").stdout.strip())
+                if failure == "create":
+                    self.assertIn("could not create local tag one/v1: tag refused", stderr)
+                    self.assertNotIn("refs/tags/one/v1", git(remote, "show-ref").stdout)
+
+    def two_entry_manifest(self) -> tuple[mirror.Manifest, dict[str, bytes]]:
+        bodies = {"one": b"one content\n", "two": b"two content\n"}
+        sources = [
+            {
+                "id": entry_id,
+                "url": f"{BASE_URL}/{entry_id}.md",
+                "dest": f"cp-cps/{entry_id}.md",
+                "expected_sha256": hashlib.sha256(body).hexdigest(),
+            }
+            for entry_id, body in bodies.items()
+        ]
+        return manifest_for_sources(sources), bodies
+
+    def test_preflight_tag_collision_keeps_archive_out_of_commits(self) -> None:
+        manifest, bodies = self.two_entry_manifest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            seed_remote_branch(repository, remote)
+            base = git(repository, "rev-parse", "HEAD").stdout.strip()
+            conflict = self.side_commit(repository, manifest.live_sources[0], b"other bytes\n")
+            git(repository, "push", str(remote), f"{conflict}:refs/tags/one/v1")
+            code, stdout, stderr, summary = run_main(
+                root,
+                repository,
+                manifest,
+                lambda source, **_kwargs: FetchResult("200", bodies[source.id]),
+            )
+            self.assertEqual(1, code)
+            head = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            self.assertEqual(base, git(remote, "rev-parse", f"{head}~1").stdout.strip())
+            self.assertEqual(
+                ["cp-cps/two.md"],
+                git(remote, "diff-tree", "--no-commit-id", "--name-only", "-r", head).stdout.splitlines(),
+            )
+            self.assertEqual("", git(remote, "ls-tree", head, mirror.ARCHIVE_DEST).stdout)
+            self.assertIn(f"| FAILED | one | {BASE_URL}/one.md | tag-collision |", summary)
+            self.assertIn("| ADDED | two |", summary)
+            self.assertIn("SKIP archive.json: not updated because 1 entry failed this run", stderr)
+            self.assertNotIn("archive.json was already pushed", stderr)
+            line = "archive.json: NOT UPDATED - 1 entry failed this run"
+            self.assertIn(line, stdout)
+            self.assertIn(line, summary)
+
+    def test_tag_race_after_push_warns_that_archive_was_pushed(self) -> None:
+        manifest, bodies = self.two_entry_manifest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            seed_remote_branch(repository, remote)
+            base = git(repository, "rev-parse", "HEAD").stdout.strip()
+            conflict = self.side_commit(repository, manifest.live_sources[0], b"other bytes\n")
+            real_push_and_verify = mirror.push_and_verify
+
+            def push_then_collide(*args, **kwargs):
+                real_push_and_verify(*args, **kwargs)
+                git(repository, "push", str(remote), f"{conflict}:refs/tags/one/v1")
+
+            code, stdout, stderr, summary = run_main(
+                root,
+                repository,
+                manifest,
+                lambda source, **_kwargs: FetchResult("200", bodies[source.id]),
+                extra_patches=(mock.patch("mirror.push_and_verify", side_effect=push_then_collide),),
+            )
+            self.assertEqual(1, code)
+            head = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            archive_commit = git(
+                remote, "log", "--format=%H", f"{base}..{head}", "--", mirror.ARCHIVE_DEST
+            ).stdout.split()[-1]
+            archive_hash = hashlib.sha256(
+                git(remote, "cat-file", "blob", f"{head}:{mirror.ARCHIVE_DEST}").stdout.encode()
+            ).hexdigest()
+            self.assertIn(f"| FAILED | one | {BASE_URL}/one.md | tag-collision |", summary)
+            self.assertIn(
+                f"WARNING: archive.json was already pushed in commit {archive_commit[:12]} "
+                "before a conflicting tag appeared for one",
+                stderr,
+            )
+            line = (
+                f"archive.json: UPDATED - 0 rows, sha256 {archive_hash[:12]} - in commit "
+                f"{archive_commit[:12]} (1 entry failed after push)"
+            )
+            self.assertIn(line, stdout)
+            self.assertIn(line, summary)
+
+    def test_legacy_and_versioned_recovery_add_version_tag_and_keep_dev_tag(self) -> None:
+        body = b"published content\n"
+        digest = hashlib.sha256(body).hexdigest()
+        for versioned in (False, True):
+            with self.subTest(versioned=versioned), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository, remote = make_repository(root)
+                source_data = {"id": "one", "url": f"{BASE_URL}/one.md", "dest": "cp-cps/one.md"}
+                subject = (
+                    f"mirror: update one to v2.7 (sha256 {digest[:12]})"
+                    if versioned
+                    else f"mirror: update one (sha256 {digest[:12]})"
+                )
+                commit = add_bot_source_commit(repository, source_data, body, subject)
+                dev_tag = f"dev/one/{commit[:12]}"
+                git(repository, "tag", dev_tag, commit)
+                git(repository, "push", str(remote), "HEAD:refs/heads/mirror-test", f"refs/tags/{dev_tag}")
+                manifest, source = self.source_manifest(body)
+                code, _stdout, _stderr, summary = run_main(root, repository, manifest, self.fetch(body))
+                self.assertEqual(0, code)
+                self.assertIn("| RETAGGED | one |", summary)
+                tags = git(remote, "show-ref").stdout
+                version_tag = mirror.tag_name(source.id, source.version or "")
+                self.assertIn(f"refs/tags/{dev_tag}\n", tags)
+                self.assertIn(f"refs/tags/{version_tag}\n", tags)
+                self.assertEqual(commit, git(remote, "rev-parse", f"refs/tags/{version_tag}^{{commit}}").stdout.strip())
+                self.assertEqual(f"{mirror.BOT_NAME} <{mirror.BOT_EMAIL}>", self.tagger(remote, version_tag))
+
+    def test_archive_only_commit_message_identity_and_summary(self) -> None:
+        body = b"published content\n"
+        first_manifest, _source = self.source_manifest(body, archive_versions=("2.5",))
+        second_manifest, _source = self.source_manifest(body, archive_versions=("2.5", "2.6"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            self.assertEqual(0, run_main(root, repository, first_manifest, self.fetch(body))[0])
+            markdown_commit = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            code, stdout, _stderr, summary = run_main(root, repository, second_manifest, self.fetch(body))
+            self.assertEqual(0, code)
+            archive_commit = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            self.assertEqual(markdown_commit, git(remote, "rev-parse", f"{archive_commit}^").stdout.strip())
+            archive = mirror.render_archive(second_manifest, BASE_URL)
+            archive_hash = hashlib.sha256(archive).hexdigest()
+            manifest_url = mirror.join_website_path(BASE_URL, mirror.MANIFEST_PATH)
+            message = git(remote, "show", "-s", "--format=%B", archive_commit).stdout.rstrip("\n")
+            self.assertEqual(mirror.archive_commit_message(archive_hash, 2, manifest_url), message)
+            lines = message.split("\n")
+            self.assertEqual(f"mirror: update archive.json (sha256 {archive_hash[:12]})", lines[0])
+            self.assertIn("Update archive index with 2 rows from the authoritative", lines[2])
+            self.assertIn(f"Source: {manifest_url}", lines)
+            self.assertTrue(all(len(line) <= 72 for line in lines if not line.startswith(("Source: ", "SHA-256: "))))
+            identity = git(remote, "show", "-s", "--format=%an <%ae>%n%cn <%ce>", archive_commit).stdout.split("\n")[:2]
+            self.assertEqual([f"{mirror.BOT_NAME} <{mirror.BOT_EMAIL}>"] * 2, identity)
+            self.assertEqual(
+                [mirror.ARCHIVE_DEST],
+                git(remote, "diff-tree", "--no-commit-id", "--name-only", "-r", archive_commit).stdout.split(),
+            )
+            self.assertEqual("", git(remote, "tag", "--points-at", archive_commit).stdout)
+            self.assertIn("**Result: CHANGED** - 0 added, 0 updated, 1 skipped, 0 retagged, 0 failed", summary)
+            expected_line = (
+                f"archive.json: UPDATED - 2 rows, sha256 {archive_hash[:12]} - "
+                f"archive-only commit {archive_commit[:12]}"
+            )
+            self.assertIn(expected_line, stdout.splitlines())
+            self.assertIn(expected_line, summary.splitlines())
+
+    def test_archive_only_blob_mismatch_is_caught_locally_and_remotely(self) -> None:
+        body = b"published content\n"
+        first_manifest, _source = self.source_manifest(body, archive_versions=("2.5",))
+        second_manifest, _source = self.source_manifest(body, archive_versions=("2.5", "2.6"))
+        for check in ("local", "remote"):
+            with self.subTest(check=check), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository, remote = make_repository(root)
+                self.assertEqual(0, run_main(root, repository, first_manifest, self.fetch(body))[0])
+                before = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+                real_sha256_blob = mirror.sha256_blob
+
+                def wrong_archive_sha256(worktree: Path, ref: str, dest: str) -> str:
+                    # The local check reads HEAD; the remote check reads the fetched SHA.
+                    if dest == mirror.ARCHIVE_DEST and (ref == "HEAD") == (check == "local"):
+                        return "0" * 64
+                    return real_sha256_blob(worktree, ref, dest)
+
+                code, _stdout, stderr, summary = run_main(
+                    root,
+                    repository,
+                    second_manifest,
+                    self.fetch(body),
+                    extra_patches=(mock.patch("mirror.sha256_blob", side_effect=wrong_archive_sha256),),
+                )
+                self.assertEqual(1, code)
+                self.assertIn("**Result: FAILED**", summary)
+                after = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+                if check == "local":
+                    self.assertIn(f"archive-only commit sha256 {'0' * 64}", stderr)
+                    self.assertIn("nothing pushed", stderr)
+                    self.assertEqual(before, after)
+                else:
+                    self.assertIn(f"archive.json remote blob sha256 {'0' * 64}", stderr)
+                    self.assertNotEqual(before, after)
+                    self.assertIn("archive.json: NOT PUSHED", summary)
+
+    def test_archive_only_commit_is_not_a_recovery_candidate(self) -> None:
+        body = b"published content\n"
+        first_manifest, _source = self.source_manifest(body, archive_versions=("2.6",))
+        second_manifest, source = self.source_manifest(body, archive_versions=("2.6", "2.7"))
+        tag = mirror.tag_name(source.id, source.version or "")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, remote = make_repository(root)
+            self.assertEqual(0, run_main(root, repository, first_manifest, self.fetch(body))[0])
+            markdown_commit = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            self.assertEqual(0, run_main(root, repository, second_manifest, self.fetch(body))[0])
+            archive_commit = git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip()
+            self.assertNotEqual(markdown_commit, archive_commit)
+            git(remote, "tag", "-d", tag)
+            code, _stdout, _stderr, summary = run_main(root, repository, second_manifest, self.fetch(body))
+            self.assertEqual(0, code)
+            self.assertIn("**Result: RETAGGED**", summary)
+            self.assertIn(f"| retagged | {markdown_commit[:12]} | {tag} |", summary)
+            self.assertEqual(archive_commit, git(remote, "rev-parse", "refs/heads/mirror-test").stdout.strip())
+            self.assertEqual(markdown_commit, git(remote, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip())
+
+    def run_target(
+        self,
+        *,
+        target: str,
+        running: str | None,
+        ref_type: str | None = None,
+        github_actions: bool = True,
+        checkout: str | None = None,
+    ) -> tuple[int, str, Path, mock.Mock]:
+        body = b"target content\n"
+        manifest, _source = self.source_manifest(body)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        repository, remote = make_repository(root)
+        if checkout is not None:
+            git(repository, "checkout", "-q", "-b", checkout)
+        fetch_manifest = mock.Mock(return_value=manifest)
+        code, _stdout, _stderr, summary = run_main(
+            root,
+            repository,
+            manifest,
+            self.fetch(body),
+            target_branch=target,
+            running_branch=running,
+            ref_type=ref_type,
+            github_actions=github_actions,
+            extra_patches=(mock.patch("mirror.fetch_manifest", fetch_manifest),),
+        )
+        return code, summary, remote, fetch_manifest
+
+    def remote_heads(self, remote: Path) -> list[str]:
+        return [line.split()[1] for line in git(remote, "show-ref", "--heads", check=False).stdout.splitlines()]
+
+    def test_target_branch_accepted_cases(self) -> None:
+        cases = (
+            ("default is running branch", "", "main", None, True, None, "main"),
+            ("mirror override", "mirror-alt", "main", None, True, None, "mirror-alt"),
+            ("push event default", "mirror-dev", "mirror-skeleton", None, True, None, "mirror-dev"),
+            ("override equals non-mirror running branch", "release", "release", None, True, None, "release"),
+            ("mirror override from a tag run", "mirror-alt", "one/v2.7", "tag", True, None, "mirror-alt"),
+            ("local checked-out branch", "work", None, None, False, "work", "work"),
+        )
+        for name, target, running, ref_type, actions, checkout, expected in cases:
+            with self.subTest(name):
+                code, summary, remote, _fetch = self.run_target(
+                    target=target, running=running, ref_type=ref_type, github_actions=actions, checkout=checkout
+                )
+                self.assertEqual(0, code, summary)
+                self.assertEqual([f"refs/heads/{expected}"], self.remote_heads(remote))
+
+    def test_target_branch_refused_cases(self) -> None:
+        cases = (
+            ("workflow-hosting branch", "mirror-skeleton", "mirror-skeleton", None, True, None,
+             "target branch mirror-skeleton is not allowed"),
+            ("other name", "release", "main", None, True, None,
+             "target branch must be the running branch or match mirror-*"),
+            ("main when not running", "main", "mirror-x", None, True, None,
+             "target branch must be the running branch or match mirror-*"),
+            ("tag ref as target", "one/v2.7", "one/v2.7", "tag", True, None,
+             "running ref one/v2.7 is not a branch; set a mirror-* target_branch"),
+            ("tag run without override", "", "one/v2.7", "tag", True, None,
+             "running ref one/v2.7 is not a branch; set a mirror-* target_branch"),
+            ("ref name without type", "", "main", "", True, None,
+             "running ref main is not a branch; set a mirror-* target_branch"),
+            ("local run without target", "", None, None, False, None,
+             "TARGET_BRANCH is required outside GitHub Actions"),
+            ("local target is not the checked-out branch", "main", None, None, False, "work",
+             "target branch must be the running branch or match mirror-*"),
+        )
+        for name, target, running, ref_type, actions, checkout, message in cases:
+            with self.subTest(name):
+                code, summary, remote, fetch_manifest = self.run_target(
+                    target=target, running=running, ref_type=ref_type, github_actions=actions, checkout=checkout
+                )
+                self.assertEqual(1, code)
+                self.assertIn(f"Run aborted: {message}", summary)
+                fetch_manifest.assert_not_called()
+                self.assertEqual([], self.remote_heads(remote))
+
+    def test_workflow_passes_push_default_and_ref_type(self) -> None:
+        workflow = (
+            Path(mirror.SCRIPT_DIR).parent / "workflows" / "ats-mirror.yml"
+        ).read_text(encoding="utf-8")
+        mirror_step = workflow.split("- name: Mirror sources to target branch", 1)[1]
+        self.assertIn(
+            "TARGET_BRANCH: ${{ inputs.target_branch || (github.event_name == 'push' && 'mirror-dev') || github.ref_name }}\n",
+            mirror_step,
+        )
+        self.assertIn("GITHUB_REF_TYPE: ${{ github.ref_type }}\n", mirror_step)
+        self.assertIn("push:\n    branches: [mirror-skeleton]\n", workflow)
+        self.assertNotIn("${{", mirror_step.split("run:", 1)[1])
 
 
 if __name__ == "__main__":
