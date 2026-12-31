@@ -61,7 +61,7 @@ After all entries, when a commit exists:
 
 7. **Push** fast-forward only to the selected target branch. The target must be
    the workflow's running branch or a `mirror-*` branch. `mirror-skeleton` is
-   reserved for the workflow trigger and is refused as a target.
+   reserved for hosting the workflow and is refused as a target.
 8. **Verify the remote.** Fetch the branch, require its SHA to equal the pushed
    commit SHA, and re-check every changed Markdown blob and, when it was
    staged, the `archive.json` blob at that SHA.
@@ -229,9 +229,10 @@ Markdown tables. The headline and the archive line are also written to stdout.
 
 ## Running
 
-- **GitHub Actions:** leave `target_branch` empty to publish to the workflow's
-  running branch (`github.ref_name`), or provide a `mirror-*` override. A
-  development push to `mirror-skeleton` publishes to `mirror-dev`.
+- **GitHub Actions:** dispatch the workflow from any branch that has the
+  workflow file; GitHub shows the Run workflow button only once the file is on
+  the default branch. Leave `target_branch` empty to publish to the running
+  branch (`github.ref_name`), or provide a `mirror-*` override.
   `mirror-skeleton` is refused as a target. A run from a tag has no running
   branch and needs a `mirror-*` override.
 - **Locally:** set `BASE_URL`, `REMOTE`, and `TARGET_BRANCH` before running the
@@ -256,7 +257,6 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/ats-mirror -v
 - Set `BASE_URL` to the production site URL before anything reaches the public repository.
 - Remove the development stack host from the host-to-entity mapping.
 - Refuse `mirror-*` target overrides before the public repository, so version tags are created only on the production branch.
-- Remove the development-only push trigger before production.
 - Enable the hourly cron after end-to-end validation against the website.
 - Handle scheduled-workflow disablement after 60 days of inactivity and alert failures.
 - Create verified bot commits through the GitHub API instead of local unsigned commits.

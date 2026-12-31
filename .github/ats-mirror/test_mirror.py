@@ -3783,7 +3783,6 @@ class VersionTagCollisionAndTargetTests(unittest.TestCase):
         cases = (
             ("default is running branch", "", "main", None, True, None, "main"),
             ("mirror override", "mirror-alt", "main", None, True, None, "mirror-alt"),
-            ("push event default", "mirror-dev", "mirror-skeleton", None, True, None, "mirror-dev"),
             ("override equals non-mirror running branch", "release", "release", None, True, None, "release"),
             ("mirror override from a tag run", "mirror-alt", "one/v2.7", "tag", True, None, "mirror-alt"),
             ("local checked-out branch", "work", None, None, False, "work", "work"),
@@ -3799,6 +3798,8 @@ class VersionTagCollisionAndTargetTests(unittest.TestCase):
     def test_target_branch_refused_cases(self) -> None:
         cases = (
             ("workflow-hosting branch", "mirror-skeleton", "mirror-skeleton", None, True, None,
+             "target branch mirror-skeleton is not allowed"),
+            ("default on workflow-hosting branch", "", "mirror-skeleton", None, True, None,
              "target branch mirror-skeleton is not allowed"),
             ("other name", "release", "main", None, True, None,
              "target branch must be the running branch or match mirror-*"),
@@ -3825,18 +3826,22 @@ class VersionTagCollisionAndTargetTests(unittest.TestCase):
                 fetch_manifest.assert_not_called()
                 self.assertEqual([], self.remote_heads(remote))
 
-    def test_workflow_passes_push_default_and_ref_type(self) -> None:
+    def test_workflow_passes_target_and_ref_type_without_push_trigger(self) -> None:
         workflow = (
             Path(mirror.SCRIPT_DIR).parent / "workflows" / "ats-mirror.yml"
         ).read_text(encoding="utf-8")
         mirror_step = workflow.split("- name: Mirror sources to target branch", 1)[1]
-        self.assertIn(
-            "TARGET_BRANCH: ${{ inputs.target_branch || (github.event_name == 'push' && 'mirror-dev') || github.ref_name }}\n",
-            mirror_step,
-        )
+        self.assertIn("TARGET_BRANCH: ${{ inputs.target_branch || github.ref_name }}\n", mirror_step)
         self.assertIn("GITHUB_REF_TYPE: ${{ github.ref_type }}\n", mirror_step)
-        self.assertIn("push:\n    branches: [mirror-skeleton]\n", workflow)
         self.assertNotIn("${{", mirror_step.split("run:", 1)[1])
+        self.assertNotIn("mirror-dev", workflow)
+        on_block = workflow.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        triggers = [
+            line.strip()
+            for line in on_block.splitlines()
+            if re.fullmatch(r"  [A-Za-z_]+:.*", line)
+        ]
+        self.assertEqual(["workflow_dispatch:"], triggers)
 
 
 if __name__ == "__main__":
